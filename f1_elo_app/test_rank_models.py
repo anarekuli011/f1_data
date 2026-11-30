@@ -82,6 +82,8 @@ def main() -> int:
         makers["xgb"] = lambda: rm.TreeModel("xgb", cols, 100, depth=2, offset=None,
                                              checkpoints=[100])
         makers["xgb_pl"] = lambda: rm.TreeModel("xgb_pl", cols, 100, checkpoints=[100])
+        makers["lgbm"] = lambda: rm.TreeModel("lgbm", cols, 100, loss="linear",
+                                              checkpoints=[100], min_child=20)
     bad = scrambled(data, s)
     for name, make in makers.items():
         a = rm.walk_forward(data, make, s, s)

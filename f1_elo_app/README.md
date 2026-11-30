@@ -662,6 +662,7 @@ py test_rank_models.py --trees                             # checks (leakage, fo
 | `catboost` | CatBoost YetiRank ranker, grouped by race, starting from ELO's strength | depth 3, lr 0.05, l2 10; 800 trees after qualifying, 200 pre-race |
 | `xgb` | XGBoost `rank:pairwise`, from scratch | depth 2, lr 0.03, l2 10; 1,200 trees after qualifying, 600 pre-race |
 | `xgb_pl` | XGBoost with the exact Plackett-Luce loss as a custom objective, starting from ELO's strength | depth 2, lr 0.02, min_child_weight 100; 600 / 100 trees |
+| `lgbm` | LightGBM lambdarank, graded on the top 10 (P1 = 10 ... P10 = 1, linear gain), starting from ELO's strength; chosen by the top-3 loss | depth 3, lr 0.03, min_data_in_leaf 20; 300 / 200 trees |
 
 - Trees get every stage feature (60 after qualifying), in the relative
   (`_rel`) version where one exists, and handle missing values
@@ -744,15 +745,128 @@ they are in `output/rank_models_scores_<stage>.csv`.
   qualifying, ELO's ratings already hold most of what the form features
   know.
 
+### Seed check, ensembles and LightGBM
+
+A second pass tested whether XGBoost's small lead is real, and whether
+averaging models or a fifth ranker does better.
+
+```powershell
+py train_rank_models.py --stage post_quali --models logit,catboost,xgb,lgbm --model-seeds 0 1 2 3 4 --ensembles logit+xgb logit+xgb_seeds logit+xgb+catboost logit+lgbm logit+xgb+lgbm   # ~55 min
+py train_rank_models.py --stage pre --models logit,catboost,xgb,lgbm --model-seeds 0 1 2 --ensembles logit+xgb logit+catboost logit+xgb+catboost logit+xgb+lgbm   # ~40 min
+```
+
+- **Seeds** (`--model-seeds`).
+  - Each tree model's walk-forward is repeated with other random seeds,
+    which change the row and column sampling. Every seed is simulated with
+    the same random numbers, so the differences come from the models.
+  - The spread is in `output/rank_models_seeds_<stage>.csv`.
+  - `<model>_seeds` is the mean of the seeds' scores, put through the
+    same temperature step.
+- **Ensembles** (`--ensembles`).
+  - The mean of the models' calibrated scores: each season's main
+    temperature times the score, both fitted on earlier seasons only.
+    The ensemble then gets its own temperatures, from 2004.
+  - For two models, the script also prints the 25/75 and 75/25 weights.
+- **LightGBM** (`lgbm`).
+  - A lambdarank ranker graded on the top 10: P1 = 10, ..., P10 = 1,
+    and 0 behind.
+  - Its settings are chosen by the top-3 loss, because it doesn't try to
+    order the back of the field.
+  - Tuning: the linear gain beat `2^grade - 1`, and starting from ELO's
+    strength beat starting from scratch. The top-3 loss is best within
+    about 200-300 trees.
+- **Tie-break.** A seed average or an ensemble replaces the best single
+  model only if it is significantly better on 2005-2022 podium log loss.
+  It is several models to keep and run, for a gain that has to be real.
+
+**After qualifying** (2005-2022 / 2023-2026).
+
+| predictor | win ll | podium ll | points ll | RPS |
+|---|---|---|---|---|
+| ELO | 1.677 / 1.523 | 0.2422 / 0.2498 | 0.4854 / 0.4805 | 0.1389 / 0.1254 |
+| logit | 1.367 / 1.190 | 0.2166 / 0.2147 | 0.4665 / 0.4496 | 0.1343 / 0.1162 |
+| catboost | 1.388 / 1.188 | 0.2156 / 0.2141 | 0.4636 / 0.4480 | 0.1342 / 0.1169 |
+| lgbm | 1.380 / 1.155 | 0.2148 / 0.2130 | 0.4677 / 0.4509 | 0.1345 / 0.1172 |
+| **xgb** | 1.355 / **1.119** | **0.2140 / 0.2072** | 0.4646 / 0.4474 | 0.1341 / 0.1165 |
+| xgb, 5 seeds averaged | 1.354 / 1.118 | 0.2138 / 0.2078 | 0.4640 / 0.4478 | 0.1340 / 0.1165 |
+| logit + xgb | **1.346** / 1.123 | 0.2150 / 0.2096 | 0.4640 / 0.4464 | 0.1339 / 0.1159 |
+| logit + xgb + catboost | 1.351 / 1.129 | 0.2146 / 0.2102 | **0.4632 / 0.4463** | 0.1339 / 0.1160 |
+| logit + xgb + lgbm | 1.348 / 1.122 | 0.2144 / 0.2101 | 0.4643 / 0.4470 | 0.1340 / 0.1161 |
+
+- **XGBoost's lead over the logit is not seed luck.** Across 5 seeds,
+  XGBoost minus the logit on podium log loss is -0.0025 ± 0.0002
+  (sd across seeds) on 2005-2022 and -0.0073 ± 0.0007 on 2023+.
+  - Every seed is ahead on both periods.
+  - The seed-to-seed sd of podium log loss is about 0.0002 for every
+    tree model, roughly a tenth of the gaps between models.
+  - Winner log loss varies more between seeds (sd about 0.005), so
+    differences of 0.01 or less in win ll between tree models are noise.
+- **Averaging seeds gains nothing real.** XGBoost's 5-seed average is
+  0.0002 better on 2005-2022 podium (interval -0.001 to +0.000), so plain
+  XGBoost stays.
+- **The ensembles trade podium for winners.**
+  - logit + XGBoost has the best 2005-2022 winner score: 1.346, against
+    1.355 for XGBoost and 1.354 for its seed average. Against the seed
+    average that is -0.008, interval -0.020 to +0.004.
+  - It is slightly worse on podium (+0.0012) and on the 2023+ winners
+    (+0.005).
+  - Its 2023+ points and RPS are a little better (RPS -0.0006,
+    significant).
+  - None of this is a clear, consistent gain over XGBoost alone, and
+    none passes the tie-break.
+- **LightGBM** is behind XGBoost on every score in both periods: winner
+  +0.025 on 2005-2022, podium +0.006 on 2023+. As an ensemble member it
+  adds nothing over logit + XGBoost.
+- **Recommendation after qualifying: unchanged, `xgb`.**
+
+**Pre-race** (2005-2022 / 2023-2026).
+
+| predictor | win ll | podium ll | points ll | RPS |
+|---|---|---|---|---|
+| ELO | 1.741 / 1.581 | 0.2505 / 0.2597 | 0.4967 / 0.4948 | 0.1410 / 0.1291 |
+| logit | 1.745 / 1.616 | 0.2489 / 0.2603 | 0.4958 / **0.4930** | 0.1407 / **0.1286** |
+| catboost | 1.744 / 1.595 | 0.2480 / 0.2592 | 0.4950 / 0.4941 | 0.1406 / 0.1289 |
+| lgbm | 1.742 / 1.604 | 0.2481 / **0.2590** | 0.4978 / 0.4945 | 0.1409 / 0.1289 |
+| xgb | 1.719 / 1.605 | 0.2476 / 0.2624 | 0.4951 / 0.4944 | 0.1407 / 0.1295 |
+| **logit + catboost** | 1.730 / **1.569** | 0.2480 / 0.2593 | 0.4945 / 0.4944 | 0.1406 / 0.1288 |
+| logit + xgb | **1.715** / 1.579 | 0.2477 / 0.2620 | 0.4946 / 0.4946 | 0.1406 / 0.1291 |
+| logit + xgb + catboost | 1.718 / 1.571 | **0.2475** / 0.2606 | **0.4944** / 0.4947 | **0.1405** / 0.1290 |
+
+- **Only logit + CatBoost passes the rule,** and narrowly.
+  - On 2005-2022 it is better than ELO on podium (-0.0025, interval
+    -0.005 to -0.000) and points (-0.0023). It is level on winners
+    (-0.011, interval -0.033 to +0.010).
+  - On 2023+ it is level everywhere: winners -0.012, podium -0.0003,
+    points -0.0004, RPS -0.0003, none significant.
+  - No single model qualifies, so the tie-break leaves it as the rule's
+    pick (`recommended` in its `.json`).
+- **XGBoost's worse 2023+ podium is not seed luck.** It is worse than the
+  logit by +0.0027 ± 0.0002 across 3 seeds. So every ensemble that
+  includes it fails the 2023+ podium check too.
+- **Seed averages** change nothing that matters, as after qualifying.
+- **My recommendation pre-race: still keep ELO.**
+  - logit + CatBoost is one pass out of 11 candidates tried, on gains
+    of 1% or less that vanish on 2023+.
+  - That is what one would expect by luck from that many tries.
+  - It would add two models and the feature pipeline to the pre-race
+    path for no measurable gain.
+  - It is ready (`race_predictions_ens_logit_catboost_pre.parquet`) if
+    you would rather follow the rule strictly.
+
 ### Recommendation for the app (step 6d)
 
 - **After qualifying: `xgb`** (`race_predictions_xgb_post_quali.parquet`,
-  `models/xgb_post_quali.*`). It is the only model that is best or tied
-  best on every score in both periods. The logit is the runner-up: almost
-  as good, and readable, if a transparent model is preferred.
-- **Pre-race: keep ELO.** No model passes the rule: better than ELO on
-  every score on 2005-2022 and no worse on the 2023+ podium, points and
-  RPS.
+  `models/xgb_post_quali.*`).
+  - It is best or tied best on every score in both periods.
+  - Its lead over the logit holds across seeds.
+  - No seed average or ensemble is significantly better.
+  - The logit is the runner-up: almost as good, and readable, if a
+    transparent model is preferred.
+- **Pre-race: keep ELO.**
+  - Of the single models, none passes the rule: better than ELO on every
+    score on 2005-2022 and no worse on the 2023+ podium, points and RPS.
+  - Only the logit + CatBoost ensemble passes, narrowly and with no
+    measurable gain on 2023+ (above).
 - **For 6d.**
   - `rank_models.read_table(model, stage)` returns a table in exactly
     `cached_predictions`' format, so `calibration.race_table` works on it
@@ -804,8 +918,11 @@ finishers. All use the same temperatures, fitted on the whole order.
 - **Trees.**
   - Each tree model was tuned over the learning rate, depth and number
     of trees.
-  - `xgb_pl` and CatBoost PairLogit overfit or ran slowly: PairLogit is
-    about 4 times slower than YetiRank, so it is off by default.
+  - `xgb_pl` overfits within 100-300 trees, so it got a slow learning
+    rate and large leaves.
+  - CatBoost PairLogit was only timed, never scored: it is about 4 times
+    slower than YetiRank (a full walk-forward would take about 25
+    minutes) and does the same pairwise job, so it is off by default.
   - CatBoost and `xgb_pl` are best starting from ELO's strength; `xgb`
     is best from scratch.
 - **Two temperatures, and where the main one is fitted.**
@@ -884,9 +1001,17 @@ points: how much ELO strength the model treats as equal to it.
   per sd, in ELO points and in rating points) and the trees' mean |SHAP|
   (plus CatBoost's PredictionValuesChange and XGBoost's total gain).
 - `rank_models_temperatures_<stage>.csv`: each season's `t` / `t_top`.
-- `models/<model>_<stage>.json` (+ `.cbm` CatBoost / `.ubj` XGBoost): the
-  final models, trained on 1990 to the latest season, with their
-  temperatures and settings.
+- `rank_models_seeds_<stage>.csv`: the seed check, every seed's scores
+  next to the logit's.
+- `models/<model>_<stage>.json` (+ `.cbm` CatBoost / `.ubj` XGBoost /
+  `.lgb.txt` LightGBM): the final models, trained on 1990 to the latest
+  season, with their temperatures and settings.
+  - A seed average's members are `models/<model>_seeds_<stage>_seed<N>.*`.
+  - An ensemble's `.json` names its components and how they are
+    combined.
+- The scores CSVs now come from the seed / ensemble runs, which left out
+  `xgb_pl`. Its earlier table and model files are still in `output/`, and
+  its scores are in the tables above.
 
 ## Notes vs. the original notebook
 

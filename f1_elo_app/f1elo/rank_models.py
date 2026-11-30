@@ -467,10 +467,18 @@ def _relevance(finish: np.ndarray, race_no: np.ndarray) -> np.ndarray:
     return (ncls - finish).astype(float)
 
 
+def _lgbm_label(finish: np.ndarray, top: int = 10) -> np.ndarray:
+    """LightGBM lambdarank grades: P1 = ``top``, P2 = top - 1, ... down to
+    1 at P``top``; 0 behind (and for retirements)."""
+    return np.where(finish > 0, np.maximum(top + 1 - finish, 0), 0).astype(int)
+
+
 class TreeModel:
-    """CatBoost (``catboost``: YetiRank / PairLogit) or XGBoost (``xgb``:
-    rank:pairwise; ``xgb_pl``: the Plackett-Luce loss) on classified cars,
-    grouped by race. ``offset="elo"`` starts every car from ELO's strength
+    """CatBoost (``catboost``: YetiRank / PairLogit), XGBoost (``xgb``:
+    rank:pairwise; ``xgb_pl``: the Plackett-Luce loss) or LightGBM
+    (``lgbm``: lambdarank, graded P1 = 10 ... P10 = 1, gain 2^grade - 1 by
+    default (``loss`` "exp") or the grade itself ("linear"), so the front
+    of the order counts most) on classified cars, grouped by race. ``offset="elo"`` starts every car from ELO's strength
     (PL units at the finish scale) so the trees fit the correction.
     ``checkpoints`` are the iteration counts predictions are made at (the
     count is chosen by walk-forward validation)."""
@@ -514,6 +522,21 @@ class TreeModel:
                 "allow_writing_files": False, "bootstrap_type": "Bernoulli",
                 "subsample": self.subsample, "rsm": self.colsample})
             self.model.fit(pool)
+        elif self.kind == "lgbm":
+            import lightgbm as lgb
+            yl = _lgbm_label(data.finish[r])
+            sizes = np.diff(np.flatnonzero(np.r_[True, qid[1:] != qid[:-1], True]))
+            gain = (list(range(int(yl.max()) + 1)) if self.loss == "linear"
+                    else [2 ** i - 1 for i in range(int(yl.max()) + 1)])
+            ds = lgb.Dataset(X, label=yl, group=sizes, init_score=base)
+            p = {"objective": "lambdarank", "learning_rate": self.lr,
+                 "max_depth": self.depth, "num_leaves": 2 ** self.depth,
+                 "lambda_l2": self.l2, "min_data_in_leaf": max(int(self.min_child), 1),
+                 "bagging_fraction": self.subsample, "bagging_freq": 1,
+                 "feature_fraction": self.colsample, "seed": self.seed,
+                 "deterministic": True, "num_threads": max(self.threads, 0),
+                 "label_gain": gain, "verbose": -1}
+            self.model = lgb.train(p, ds, self.iterations)
         else:
             import xgboost as xgb
             dm = xgb.DMatrix(X, label=y, base_margin=base, qid=qid)
@@ -544,6 +567,8 @@ class TreeModel:
         k = n_iter or self.iterations
         if self.kind == "catboost":
             return self.model.predict(X, prediction_type="RawFormulaVal", ntree_end=k) + base
+        if self.kind == "lgbm":
+            return self.model.predict(X, num_iteration=k, raw_score=True) + base
         import xgboost as xgb
         return self.model.predict(xgb.DMatrix(X, base_margin=base), iteration_range=(0, k))
 
@@ -562,6 +587,11 @@ class TreeModel:
             shap = self.model.get_feature_importance(pool, type="ShapValues")[:, :-1]
             own = self.model.get_feature_importance(type="PredictionValuesChange")
             own_name = "catboost_pvc"
+        elif self.kind == "lgbm":
+            shap = self.model.predict(X, pred_contrib=True)[:, :-1]
+            own = self.model.feature_importance(importance_type="gain").astype(float)
+            own = 100 * own / own.sum() if own.sum() > 0 else own
+            own_name = "lgbm_gain_pct"
         else:
             import xgboost as xgb
             shap = self.model.predict(xgb.DMatrix(X), pred_contribs=True)[:, :-1]
@@ -576,6 +606,9 @@ class TreeModel:
     def save(self, path_stem) -> list:
         if self.kind == "catboost":
             p = f"{path_stem}.cbm"
+            self.model.save_model(p)
+        elif self.kind == "lgbm":
+            p = f"{path_stem}.lgb.txt"
             self.model.save_model(p)
         else:
             p = f"{path_stem}.ubj"
@@ -833,7 +866,9 @@ def save_model(model, name: str, stage: str, temp: Temperature, info: dict) -> l
     stem = MODEL_DIR / f"{name}_{stage}"
     meta = {"name": name, "stage": stage, "temperature": asdict(temp), **info}
     files = []
-    if isinstance(model, LogitModel):
+    if model is None:                  # an ensemble or seed average: see info
+        pass
+    elif isinstance(model, LogitModel):
         meta["model"] = model.to_dict()
     else:
         meta["model"] = model.params()

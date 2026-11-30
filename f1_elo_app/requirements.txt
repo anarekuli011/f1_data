@@ -6,3 +6,4 @@ plotly>=5.20
 requests>=2.31
 catboost>=1.2
 xgboost>=2.0
+lightgbm>=4.0
