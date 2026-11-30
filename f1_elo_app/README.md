@@ -19,7 +19,8 @@ f1_elo_app/
 │   ├── simulate.py         # race simulation: chance of every finishing position
 │   ├── calibration.py      # scores, baselines and calibration of the race predictions
 │   ├── features.py         # race feature table for the step 6 models
-│   └── rank_models.py      # finishing-order models (rank-ordered logit, CatBoost, XGBoost)
+│   ├── rank_models.py      # finishing-order models (rank-ordered logit, CatBoost, XGBoost)
+│   └── dnf_models.py       # retirement models (logit, discrete-time hazard, XGBoost)
 ├── app.py                  # Streamlit app: ratings, race predictions, calibration
 ├── predictions_app.py      # the app's Predictions and Calibration views
 ├── app_common.py           # helpers shared by the app's views
@@ -31,6 +32,8 @@ f1_elo_app/
 ├── test_features_leakage.py # CLI: checks no feature uses its own race or later
 ├── train_rank_models.py    # CLI: train + score the finishing-order models vs ELO
 ├── test_rank_models.py     # CLI: checks for the finishing-order models (leakage, format)
+├── train_dnf_models.py     # CLI: train + score the retirement models vs ELO's, end to end
+├── test_dnf_models.py      # CLI: checks for the retirement models (fits, leakage, format)
 ├── make_sample_data.py     # generates fake CSVs so you can test immediately
 ├── requirements.txt
 └── data/                   # <-- put the Kaggle CSVs here (see below)
@@ -1012,6 +1015,372 @@ points: how much ELO strength the model treats as equal to it.
 - The scores CSVs now come from the seed / ensemble runs, which left out
   `xgb_pl`. Its earlier table and model files are still in `output/`, and
   its scores are in the tables above.
+
+## Retirement models (step 6c)
+
+`f1elo/dnf_models.py` trains machine-learned retirement models. It tests
+whether they beat the ELO retirement model (`f1elo/reliability.py`, plus
+the grid-slot step after qualifying), first on retirements, then end to
+end in the race simulation.
+
+```powershell
+py train_dnf_models.py                                      # both stages, every model (~23 min)
+py train_dnf_models.py --stage post_quali --models hazard   # one model (~3 min)
+py train_dnf_models.py --stage pre --models logit,hazard --hazard-sets full --lam 0.001 0.003
+py train_dnf_models.py --models logit,hazard --train-start 1970 1980 1990 --no-sim --no-save
+py test_dnf_models.py --trees                               # checks (fits, leakage, format), ~3 min
+```
+
+### The models
+
+| model | what |
+|---|---|
+| `logit` | logistic regression on "did not finish" |
+| `xgb` | XGBoost `binary:logistic`, starting from ELO's P(DNF) (the trees fit the correction) |
+| `hazard` | **discrete-time hazard model**, logistic: the chance of retiring in each part of the race, given the car is still running |
+| `hazard_cr` | the same with competing risks: incidents vs everything else |
+| `hazard_xgb` | XGBoost on the interval rows, the interval a feature, starting from ELO's P(DNF) spread evenly over the intervals |
+
+- **Intervals.** Each race is split by the share of the winner's laps
+  completed (`y_laps_share`):
+  - lap 1 (no lap completed);
+  - up to 25%;
+  - 25-50%;
+  - 50-75%;
+  - 75-100%.
+
+  A finisher is at risk in all five intervals; a car that retires is at
+  risk up to the interval it stopped in. P(DNF) = 1 - Π(1 - h_k).
+- **Interval terms.** A term can act on every interval, on lap 1 only
+  (`@lap1`), on the rest only (`@later`), or with one slope per interval
+  (`@iv`). So the grid slot can matter on lap 1 differently from later,
+  and the era's level can differ by phase.
+- **Competing risks** (`hazard_cr`). One logit per cause per interval
+  (Begg-Gray), combined as a multinomial: incidents (accident, collision,
+  spin, damage, puncture) and everything else (mechanical plus "other").
+  - Retirements with an unknown cause ("Retired", nearly all of them since
+    2023) are split between the causes by the model's own posterior share
+    (one EM step), so they still count.
+- **"Other" retirements** are rare: 3-5% of retirements before 2023, about
+  11% since, mostly disqualifications. Examples: disqualified, withdrew,
+  did not start, injured.
+  - They stay retirements, in the interval where the car stopped. A
+    did-not-start falls in lap 1; a disqualification after the flag in
+    the last interval.
+  - `hazard_cr` counts them with the non-incident cause.
+- **Features.** From the step 6a table:
+  - ELO's P(DNF) (as a logit);
+  - the field's retirement rate (the era's level);
+  - team and driver retirement rates relative to that level;
+  - the circuit's retirement and lap-1 retirement history (relative);
+  - street circuit;
+  - the first 7 races of a rules era;
+  - field size;
+  - ELO driver and car ratings, the log of the ELO strength rank;
+  - starts, age, and driver and team finishing form;
+  - after qualifying, grid slot, slot², log grid rank, the gap to pole
+    (slow tail clipped), and places lost to a grid penalty.
+
+  Clipped at the 2% / 98% quantiles. A missing value takes the race's
+  average and gets a missing-value indicator.
+  - The trees get every stage feature (relative versions) plus these.
+- **Leakage.** Grid 0 also marks cars that withdrew before the start,
+  which isn't known after qualifying. So there is no pit-lane flag, grid
+  rank or grid-missing indicator: grid 0 counts as the last slot, as in
+  the ELO grid step. `test_dnf_models.py` checks that no `y_` column or
+  one of these is an input.
+- **Penalty.** L2 on the standardised terms. ELO's P(DNF), the field's
+  rate, the intercept and the interval terms are not penalised: shrinking
+  them pulled every prediction toward the training average, and the
+  hazard models then over-predicted 2023+ (0.159 vs 0.127).
+
+### Validation
+
+- **As in step 6b.**
+  - Walk-forward season by season: for every season from 2003 (where the
+    6b tables start), train on 1990 to the season before, and predict it.
+  - Settings (term set, penalty, trees) are chosen on retirement log loss
+    over 2005-2022.
+  - 2023-2026 is the holdout, predicted the same way with the settings
+    frozen.
+- **Training start.** Tested, not assumed. 1990 was best or tied in both
+  stages, against 1980 and 1970. Tuning log loss after qualifying:
+  - hazard: 0.4679 (1990), 0.4684 (1980), 0.4697 (1970);
+  - logit: 0.4693 (1990), 0.4693 (1980), 0.4700 (1970).
+- **The shared race factor** (`dnf_race_corr`) is refitted for every
+  P(DNF), ELO's included, on 2005-2022, by the log loss of the number of
+  finishers per race (exact distributions).
+- **End to end.**
+  - Every race in the order model's table is simulated with each P(DNF)
+    and its race factor, with the same seeds: from 2004 after qualifying
+    (6b's `xgb` table starts there), from 2003 pre-race.
+  - The finishing order is 6b's `xgb` after qualifying and ELO's
+    pre-race, as 6d will use them.
+  - Each is scored against the same order with ELO's retirements. With
+    ELO's P(DNF) the simulation reproduces the cached `xgb` and ELO
+    tables exactly.
+- **The rule.** Keep a model only if it:
+  - beats ELO's retirement chance on log loss over 2005-2022;
+  - is no worse on 2023+;
+  - is not significantly worse end to end on win, podium or points log
+    loss or Brier, or RPS, in either period (95% paired interval above 0).
+
+  The kept model with the lowest tuning log loss is recommended.
+
+### Results: retirements
+
+Retirement log loss, 2005-2022 (walk-forward) / 2023-2026 (holdout), with
+the difference from ELO (95% interval, races resampled 2,000 times).
+`auc race` is the AUC within each race: how well the model ranks the cars
+of one race. Every row uses its own refitted race factor.
+
+**After qualifying**
+
+| predictor | log loss | vs ELO, 2005-2022 | vs ELO, 2023+ | AUC race | finishers ll | race factor |
+|---|---|---|---|---|---|---|
+| ELO (with the grid step) | 0.4719 / 0.3726 | | | 0.597 / 0.607 | 2.154 / 1.914 | 0.06 |
+| base rate | 0.4795 / 0.3808 | +0.0076 | +0.0082 | 0.5 / 0.5 | 2.159 / 1.911 | 0.055 |
+| logit | 0.4687 / **0.3691** | -0.0032 (-0.0055..-0.0007) | -0.0035 (-0.0084..+0.0004) | 0.604 / 0.628 | 2.136 / 1.891 | 0.05 |
+| **hazard** | **0.4679** / 0.3696 | **-0.0040 (-0.0062..-0.0017)** | -0.0030 (-0.0078..+0.0010) | 0.603 / **0.634** | 2.131 / 1.897 | 0.05 |
+| hazard_cr | 0.4681 / 0.3696 | -0.0038 | -0.0030 | 0.601 / 0.631 | 2.130 / 1.896 | 0.05 |
+| xgb | 0.4696 / 0.3721 | -0.0023 | -0.0005 | 0.598 / 0.615 | 2.131 / 1.914 | 0.05 |
+| hazard_xgb | 0.4695 / 0.3716 | -0.0024 | -0.0010 | 0.598 / 0.617 | 2.133 / 1.910 | 0.05 |
+
+**Pre-race**
+
+| predictor | log loss | vs ELO, 2005-2022 | vs ELO, 2023+ | AUC race | finishers ll |
+|---|---|---|---|---|---|
+| ELO | 0.4723 / 0.3744 | | | 0.591 / 0.588 | 2.154 / 1.915 |
+| logit | 0.4696 / **0.3724** | -0.0028 (-0.0051..-0.0004) | -0.0020 (-0.0067..+0.0019) | 0.597 / 0.593 | 2.133 / 1.892 |
+| **hazard** | **0.4689** / 0.3726 | **-0.0034 (-0.0054..-0.0013)** | -0.0018 (-0.0061..+0.0019) | 0.594 / 0.598 | 2.128 / 1.895 |
+| hazard_cr | 0.4690 / 0.3726 | -0.0033 | -0.0018 | 0.593 / 0.600 | 2.127 / 1.895 |
+| xgb | 0.4702 / 0.3743 | -0.0022 | -0.0002 | 0.596 / 0.597 | 2.130 / 1.911 |
+| hazard_xgb | 0.4703 / 0.3738 | -0.0020 | -0.0006 | 0.592 / 0.593 | 2.133 / 1.905 |
+
+- **The gains are modest, as 6a's signal checks said they would be.**
+  - About 0.7-0.9% of the log loss on 2005-2022, significant for every
+    model.
+  - Smaller on 2023+, where every interval crosses 0. The direction is the
+    same.
+- **The logistic models beat the trees.** The XGBoost versions gain about
+  half as much on 2005-2022 and almost nothing on 2023+.
+- **The hazard structure helps a little.**
+  - The hazard model is the best on 2005-2022 in both stages, but only
+    just ahead of the plain logit: -0.0009 after qualifying (interval
+    -0.0018..+0.0001) and -0.0006 pre-race (-0.0015..+0.0003).
+  - On 2023+ the logit is marginally ahead.
+  - Competing risks add nothing over the single hazard (±0.0002).
+- **Era starts** (the first 7 races of a rules era, a weakness of the ELO
+  model since step 4). Predicted vs actual retirement rate:
+
+  | | ELO | hazard | actual |
+  |---|---|---|---|
+  | 2009, 2014, 2017, 2022 (28 races) | 16.7% | 19.1% | 20.9% |
+  | 2026 (7 races) | 13.2% | 14.8% | 23.4% |
+
+  - In 2026 the log loss improves by 0.029 (interval -0.058..-0.003)
+    after qualifying, and by 0.024 pre-race.
+  - So the `era_early` term (+0.26 / +0.23 log-odds on lap 1 / later)
+    helps, but under-predicts a big rule change like 2026.
+- **The number of finishers.**
+  - Every new P(DNF) predicts it better: finishers log loss 2.131 vs
+    2.154 on 2005-2022, 1.897 vs 1.914 on 2023+.
+  - Part of the race-to-race spread is now explained, so the refitted
+    race factor is a little lower: 0.05 vs 0.06 for ELO's P(DNF).
+  - Refitted on 2005-2022, ELO's own factor comes out at 0.06, not
+    step 4's 0.04 (fitted on 1990-2022). At 0.04 its variance ratio is
+    1.11.
+  - Retirement counts per race, predicted vs actual, are in
+    `dnf_models_finishers_<stage>.csv`.
+- **Calibration** (`dnf_models_bands_<stage>.csv`). The hazard model is
+  within 3 points of the actual rate in every band from 5% to 40% on
+  2005-2022 (the 25-30% band: 0.27 predicted vs 0.24 actual). Its 40-50%
+  band is 0.43 predicted vs 0.39 actual (130 cars).
+  - The level follows the era as well as ELO's: 19.8% predicted vs 18.8%
+    actual on 2005-2022, and 13.0% vs 12.7% on 2023+. ELO gives 19.5%
+    and 12.8%.
+
+### Results: end to end
+
+The race simulation with each P(DNF) and its race factor, against the
+same finishing order with ELO's retirements: `xgb` after qualifying, ELO
+pre-race. 2005-2022 / 2023-2026, differences with 95% intervals
+(`dnf_models_sim_scores_<stage>.csv`).
+
+**After qualifying (xgb order)**
+
+| retirements | win ll | podium ll | points ll | RPS |
+|---|---|---|---|---|
+| ELO (as the 6b `xgb` table) | 1.3550 / 1.1186 | 0.2140 / 0.2072 | 0.4646 / 0.4474 | 0.1341 / 0.1165 |
+| ELO, race factor 0.06 | +0.0001 / -0.0000 | +0.0000 / -0.0000 | +0.0000 / +0.0001 | 0.0000 / 0.0000 |
+| logit | -0.0007 / -0.0022 | +0.0004 / -0.0001 | -0.0009 / -0.0017 | -0.0003 / -0.0005 |
+| **hazard** | -0.0005 / -0.0007 | +0.0002 / -0.0001 | **-0.0016** (-0.003..-0.001) / -0.0018 | **-0.0005** / -0.0006 |
+| hazard_cr | -0.0004 / +0.0001 | +0.0001 / -0.0002 | -0.0017 / -0.0019 | -0.0005 / -0.0006 |
+| xgb | +0.0002 / +0.0003 | +0.0002 / -0.0001 | -0.0001 / -0.0005 | -0.0002 / -0.0001 |
+| hazard_xgb | +0.0005 / +0.0008 | +0.0002 / -0.0001 | -0.0002 / -0.0010 | -0.0002 / -0.0002 |
+
+**Pre-race (ELO order)**
+
+| retirements | win ll | podium ll | points ll | RPS |
+|---|---|---|---|---|
+| ELO | 1.7408 / 1.5813 | 0.2505 / 0.2597 | 0.4967 / 0.4948 | 0.1410 / 0.1291 |
+| logit | -0.0027 / -0.0001 | -0.0003 / -0.0002 | -0.0010 / +0.0003 | -0.0004 / -0.0002 |
+| **hazard** | -0.0021 / +0.0024 | **-0.0007** / -0.0003 | **-0.0019** / -0.0005 | **-0.0006** / -0.0003 |
+| hazard_cr | -0.0020 / +0.0033 | -0.0008 / -0.0004 | -0.0021 / -0.0007 | -0.0006 / -0.0004 |
+| xgb | -0.0006 / +0.0010 | +0.0001 / -0.0000 | -0.0003 / +0.0001 | -0.0002 / -0.0000 |
+| hazard_xgb | -0.0000 / +0.0013 | +0.0001 / +0.0000 | -0.0003 / +0.0001 | -0.0002 / -0.0001 |
+
+- **Retirements are a small part of the race scores.** The gains are
+  0.3-0.4% of the points log loss and RPS, under a tenth of what 6b's
+  finishing order gained. Changing ELO's race factor from 0.04 to 0.06
+  changes nothing.
+- **Points and RPS gain most.** These depend on which midfield cars
+  finish.
+- **Winners barely move, and can go the wrong way.** The first hazard
+  model was significantly worse on 2005-2022 winners (+0.004). It put
+  the favourites' P(DNF) too high: 12.6% for the top 2 cars by ELO
+  strength, against 9.3% actual (ELO 10.6%).
+  - Adding the log of the ELO strength rank and of the grid rank (6b's
+    key term) fixed it: 11.6% for the actual winners, with ELO at 11.4%.
+- **The verdict.**
+  - After qualifying, `logit` fails the rule on a tiny but significant
+    podium Brier rise (+0.0001). `hazard`, `hazard_cr`, `xgb` and
+    `hazard_xgb` pass.
+  - Pre-race, `hazard_xgb` fails (2023+ winners +0.0013, interval
+    +0.000..+0.002). `logit`, `hazard`, `hazard_cr` and `xgb` pass.
+  - In both stages `hazard` has the lowest tuning log loss of those that
+    pass.
+
+### What the hazard model learned
+
+Observed hazard per interval (the share of cars still running that retire
+in it) for every race from 1980. Incidents are accidents, collisions,
+spins, damage and punctures; the rest is mechanical plus "other". Causes
+are mostly unknown since 2023.
+
+| era | lap 1 | to 25% | 25-50% | 50-75% | 75-100% | retired | incident | rest |
+|---|---|---|---|---|---|---|---|---|
+| 1980-89 | 0.046 | 0.168 | 0.173 | 0.180 | 0.124 | 52.8% | 12.8% | 38.7% |
+| 1990-99 | 0.056 | 0.124 | 0.153 | 0.164 | 0.092 | 46.8% | 16.6% | 30.0% |
+| 2000-08 | 0.045 | 0.077 | 0.084 | 0.096 | 0.061 | 31.4% | 11.2% | 20.1% |
+| 2009-16 | 0.033 | 0.043 | 0.047 | 0.042 | 0.029 | 18.0% | 6.9% | 9.7% |
+| 2017-22 | 0.029 | 0.039 | 0.032 | 0.039 | 0.030 | 15.7% | 6.9% | 8.6% |
+| 2023+ | 0.030 | 0.031 | 0.026 | 0.033 | 0.014 | 12.7% | (unknown) | |
+
+- **Mechanical risk collapsed; lap 1 didn't.**
+  - The non-incident hazard per quarter of the race fell from 0.12-0.14 in
+    the 1980s to about 0.02-0.03 since 2009.
+  - The lap-1 hazard, three-quarters incidents, only fell from about 0.05
+    to 0.03.
+  - So lap 1 is now as risky as any quarter of the race. The model needs
+    the era's level per interval (`lg_base@iv`): its slope on lap 1 is a
+    third of the later intervals' (0.32 vs 0.75-0.96 log-odds per unit).
+- **Lap 1 and the grid.** The final model (1990-2026), with every 2025 car
+  moved to each grid slot:
+
+  | grid | 1 | 2 | 3 | 5 | 8 | 10 | 15 | 20 |
+  |---|---|---|---|---|---|---|---|---|
+  | lap-1 retirement | 1.3% | 1.5% | 1.7% | 2.0% | 2.4% | 2.6% | 3.3% | 4.2% |
+  | later retirement | 6.8% | 7.3% | 7.6% | 8.1% | 8.7% | 9.0% | 9.7% | 10.3% |
+  | P(DNF) | 8.0% | 8.7% | 9.2% | 10.0% | 10.8% | 11.4% | 12.6% | 14.0% |
+
+  - The grid matters most on lap 1: from pole to P20 the lap-1 risk
+    triples, the rest of the race rises by half. The log grid rank makes
+    the front of the grid safest.
+  - Observed 2014-2026 lap-1 retirement rates: pole 1.5%, P2-P3 2.2%,
+    P7-P10 3.1%, P16 and back 3.7%.
+  - Pre-race the log ELO rank plays the same role.
+- **Other terms** (final model, log-odds).
+  - The circuit's lap-1 history acts on lap 1: +2.3 per unit of the
+    relative lap-1 retirement share, i.e. +0.023 for a circuit 1 point
+    above the field.
+  - Its retirement history acts later: +1.7 per unit.
+  - Street circuits: +0.16 on lap 1, +0.20 later.
+  - Era start: +0.26 on lap 1, +0.23 later.
+  - The team's rate relative to the era acts later (+0.13); the driver's
+    on both (+0.18 / +0.21).
+  - Experienced drivers retire less on lap 1 (-0.10 per log start).
+  - ELO's own P(DNF) gets little weight once these are in (0.01 on lap 1,
+    0.07 later).
+  - All coefficients: `dnf_models_importance_<stage>.csv`.
+- **Competing risks on 2023+.** Here the causes are unknown. The cause
+  model, fitted on the known causes, estimates 5.6% of cars per race
+  retiring from an incident and 7.6% from anything else. For 2017-2022,
+  where causes are known, it gives 6.7% / 9.7%, against 6.9% / 8.6%
+  actual.
+- **Weak spot.** Lap 1 is over-predicted on 2005-2013 (0.049 vs 0.037).
+  The lap-1 rate fell faster than the era's level suggests. Later
+  intervals are close in every era.
+
+### Recommendation for the app (step 6d)
+
+- **After qualifying: `hazard`**, with `xgb`'s finishing order
+  (`race_predictions_xgb+hazard_post_quali.parquet`,
+  `models/dnf_hazard_post_quali.json`, race factor 0.05).
+  - It is the best retirement model on 2005-2022 (-0.0040, interval
+    -0.0062..-0.0017) and better than ELO on 2023+ (-0.0030).
+  - End to end it improves points log loss and RPS in both periods and
+    leaves winners and podium level.
+  - The plain logit is a near-equal alternative on retirements, but it
+    failed the end-to-end rule on podium Brier.
+- **Pre-race: `hazard` passes the rule** (with ELO's order:
+  `race_predictions_elo+hazard_pre.parquet`,
+  `models/dnf_hazard_pre.json`, race factor 0.05).
+  - The case is weaker than after qualifying. On 2023+ the retirement
+    gain is -0.0018 with an interval across 0, and winners are +0.0024
+    (-0.001..+0.005, not significant).
+  - Its gains on 2005-2022 are significant: points -0.0019, podium
+    -0.0007, RPS -0.0006. The 2023+ points and RPS gains are in the same
+    direction.
+  - Using it in both stages keeps 6d to one retirement model. If 2023+
+    winners matter most, keeping ELO's retirement model pre-race is the
+    cautious choice.
+- **For 6d.**
+  - `dnf_models.read_table(order, dnf, stage)` returns the table, in
+    exactly `cached_predictions`' format.
+    - It covers 2004 on after qualifying and 2003 on pre-race, all out of
+      sample.
+    - The `.json` has the settings and `recommended`.
+    - `strength` is the order model's, as in 6b.
+  - To predict a new race:
+    - Build its feature row, plus the derived columns of
+      `dnf_models.add_derived`.
+    - Load the model from `models/dnf_hazard_<stage>.json`: its design
+      (terms, clip bounds, means, sds), coefficients and interval edges.
+    - P(DNF) = 1 - Π(1 - h_k).
+    - Simulate with `dnf_race_corr` 0.05, the cars in ELO's pre-race
+      order.
+  - Rerun `py train_dnf_models.py --models hazard` after new races (a few
+    minutes per stage).
+
+### Files (output/, gitignored)
+
+- `race_predictions_<order>+<model>_<stage>.parquet` (+ `.json`): the
+  order model's prediction table with this P(DNF) and race factor:
+  `xgb+<model>` after qualifying, `elo+<model>` pre-race. Exactly the
+  columns of `race_predictions_<stage>.parquet`, races from 2004 after
+  qualifying and 2003 pre-race.
+- `dnf_models_scores_<stage>.csv`: retirement scores per predictor and
+  period (2005-2022, 2023+, and the era starts in each), with the log
+  loss difference from ELO and its interval, and the race factor.
+- `dnf_models_sim_scores_<stage>.csv`: end-to-end scores, in the format
+  of `rank_models_scores_<stage>.csv`.
+- `dnf_models_bands_<stage>.csv`: calibration bands of P(DNF) per
+  predictor, period and group (all, era, era start).
+- `dnf_models_corr_<stage>.csv`: finisher-count log loss and variance
+  ratio per race factor, per predictor.
+- `dnf_models_finishers_<stage>.csv`: retirements per race, actual vs
+  predicted number of races.
+- `dnf_models_hazard_<stage>.csv`: observed vs walk-forward predicted
+  hazard per interval and era, with the incident share among known
+  causes.
+- `dnf_models_grid_post_quali.csv`: lap-1 and later retirement by fifth
+  of the grid, observed vs predicted.
+- `dnf_models_tuning_<stage>.csv`: every setting tried.
+- `dnf_models_importance_<stage>.csv`: logit coefficients (per sd and
+  per unit, per cause for `hazard_cr`), trees' mean |SHAP|.
+- `models/dnf_<model>_<stage>.json` (+ `.ubj` for XGBoost): the final
+  models, trained on 1990 to the latest season, with their race factor.
 
 ## Notes vs. the original notebook
 
