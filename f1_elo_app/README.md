@@ -20,7 +20,8 @@ f1_elo_app/
 │   ├── calibration.py      # scores, baselines and calibration of the race predictions
 │   ├── features.py         # race feature table for the step 6 models
 │   ├── rank_models.py      # finishing-order models (rank-ordered logit, CatBoost, XGBoost)
-│   └── dnf_models.py       # retirement models (logit, discrete-time hazard, XGBoost)
+│   ├── dnf_models.py       # retirement models (logit, discrete-time hazard, XGBoost)
+│   └── ml_predict.py       # the chosen ML models for the app, incl. the next race after qualifying
 ├── app.py                  # Streamlit app: ratings, race predictions, calibration
 ├── predictions_app.py      # the app's Predictions and Calibration views
 ├── app_common.py           # helpers shared by the app's views
@@ -34,6 +35,8 @@ f1_elo_app/
 ├── test_rank_models.py     # CLI: checks for the finishing-order models (leakage, format)
 ├── train_dnf_models.py     # CLI: train + score the retirement models vs ELO's, end to end
 ├── test_dnf_models.py      # CLI: checks for the retirement models (fits, leakage, format)
+├── quali_grid_check.py     # CLI: what predicting on the qualifying order (no official grid) costs
+├── backtest_ml_calibration.py # CLI: the ML model's calibration, for the app's Calibration view
 ├── make_sample_data.py     # generates fake CSVs so you can test immediately
 ├── requirements.txt
 └── data/                   # <-- put the Kaggle CSVs here (see below)
@@ -92,8 +95,17 @@ page's caches are keyed on the data files, so they refresh after an update.
 - **Drivers / Constructors**: ratings over time, with a summary table.
 - **Predictions**: one race's chances from the race simulation below.
   - Race: the next race (default) or any past race by season and round.
-    Stage: before or after qualifying. The next race is before qualifying
-    only, as there's no qualifying result for it yet.
+    Stage: before or after qualifying. The next race has both stages once
+    its qualifying is in the data ("Check for new races" fetches it);
+    before that, before qualifying only.
+  - Model, after qualifying: "ML (XGBoost + hazard)" (default) or "ELO"
+    (see "The ML models in the app (step 6d)"). Before qualifying: ELO
+    only. "Compare with the other model" adds both models' win, podium,
+    points and DNF chances side by side, with the differences. The page
+    says which model made the numbers and how (walk-forward, final
+    models, or the next race from qualifying), and falls back to ELO with
+    a note where the ML model can't predict (before 2004, missing model
+    files).
   - Main table: win, podium, points and DNF chances, and the expected
     position if classified (retirements left out). The points column names
     the season's scoring places, e.g. "Points (top 6)" before 2003. Tiny
@@ -106,15 +118,19 @@ page's caches are keyed on the data files, so they refresh after an update.
     outlined. Below it, one driver's chance of each position, and why their
     P(DNF) is what it is: the team's and driver's recent retirements next to
     the era rate.
-  - Next race: the entry list is copied from the latest race. "Change a
-    seat" puts another driver from the data in a car.
+  - Next race before qualifying: the entry list is copied from the latest
+    race. "Change a seat" puts another driver from the data in a car.
+  - Next race after qualifying: the entry list and grid come from
+    qualifying. "Grid penalties" moves cars back (places dropped, or the
+    back of the grid / pit lane).
   - Past races come from the calibration cache,
     `output/race_predictions_<stage>.parquet`. Loading it takes under a
     second; after new data it is rebuilt once, in about 75 s. The next race
     is simulated on demand, in a few seconds. The numbers are identical to
     `py predict_race.py` for the same race.
 - **Calibration**: how far to trust the predictions, read from the CSVs
-  `backtest_calibration.py` writes. It has plain-language trust notes,
+  `backtest_calibration.py` (ELO) and `backtest_ml_calibration.py` (ML,
+  after qualifying: Model "ML") write. It has plain-language trust notes,
   predicted-vs-actual diagrams for win, podium, points and DNF, the model
   vs baselines with 95% intervals, and the number of finishers per race.
   Pick the stage, the period (1990-2022 tuning or 2023-2026 holdout) and
@@ -124,9 +140,9 @@ page's caches are keyed on the data files, so they refresh after an update.
 The Predictions view reads every race through one function,
 `predictions_app.load_predictions`, which returns a standard table: one row
 per car with the inputs, P1 ... Pn, DNF, win, podium, points, exp_pos and
-actual. The model behind it is looked up in `predictions_app.SOURCES`, so
-another model that produces the same table needs only an entry there and a
-"Model" option.
+actual. The model behind it is looked up in `predictions_app.SOURCES`
+(ELO and ML), so another model that produces the same table needs only an
+entry there and a "Model" option.
 
 ## Using it as a library
 
@@ -1394,6 +1410,179 @@ are mostly unknown since 2023.
   per unit, per cause for `hazard_cr`), trees' mean |SHAP|.
 - `models/dnf_<model>_<stage>.json` (+ `.ubj` for XGBoost): the final
   models, trained on 1990 to the latest season, with their race factor.
+
+## The ML models in the app (step 6d)
+
+After qualifying, the Predictions view uses the models steps 6b-6c chose:
+the `xgb` finishing order plus the `hazard` retirement model, in the same
+race simulation (shared race factor 0.05, cars drawn in ELO's pre-race
+order). "ELO" stays selectable for comparison. Before qualifying the app
+shows ELO only: no machine-learned model beat it.
+
+`f1elo/ml_predict.py` does the work; the app reads it through
+`predictions_app.load_predictions`, as before. A race is predicted one of
+four ways, and the page says which:
+
+| race | how | out of sample? |
+|---|---|---|
+| 2004 to the models' training end | the cached walk-forward table, `race_predictions_xgb+hazard_post_quali.parquet` (identical numbers to `dnf_models.read_table`) | yes: each season by models trained on the seasons before it |
+| after the training end, result in | the saved final models, `models/xgb_post_quali.*` and `models/dnf_hazard_post_quali.json`, on the race's feature row | yes: the race came after the training data |
+| the next race, qualifying in, no result yet | the same final models, on a feature row built from qualifying (below) | yes |
+| before 2004 | ELO, with a note: the walk-forward needs earlier seasons to train on | – |
+
+The final models were trained on 1990 to the latest race at training time.
+The model files only record the season (`"train": [1990, 2026]`), so the
+last race is read from the walk-forward table written in the same run (same
+`data` fingerprint): currently 2026 R21 Las Vegas. Newer races get a
+"trained through ..., N newer races" note in the sidebar.
+
+**A final-model race differs from its walk-forward version.** For example,
+Las Vegas 2026 (the last training race, so in-sample for the final models
+and only usable as a check): Verstappen win 52.0% final vs 55.1%
+walk-forward. The final models were trained on one more season (2026,
+including that race), and their temperature is fitted on every
+walk-forward season rather than the seasons before 2026. For a race after
+the training end, the final models are what the next walk-forward would
+use anyway, except that the walk-forward refits a season at a time.
+
+### Retraining
+
+Retrain after new races, so they join the walk-forward table and the final
+models see them (from the f1_elo_app folder):
+
+```powershell
+py train_rank_models.py --stage post_quali --models xgb
+py train_dnf_models.py --stage post_quali --models hazard
+```
+
+About 6 and 5 minutes (timed here with the app running alongside). On the
+same data they rebuild the same models: identical temperatures, settings and
+race factor. The app's sidebar shows these commands when races have been
+added since the training end. (The full runs, every model and both stages,
+take about 25 minutes per script.)
+
+Then `py backtest_ml_calibration.py` (about a minute) refreshes the
+Calibration view's ML numbers. Until you retrain, newer races are predicted
+by the final models, which is still out of sample. Retraining once or twice
+a season is enough: one race adds about 1/700 to the training data.
+
+### The next race after qualifying
+
+Once a weekend's qualifying is in the data, its prediction appears without
+waiting for the race. "Check for new races" fetches qualifying with the
+results, and its report says when an after-qualifying prediction is ready.
+The Next race option then has both stages.
+
+`ml_predict.pending_stage` builds the race's row the way the walk-forward
+table's rows were built, from data available after qualifying:
+
+- **ELO.** The engine after the latest race runs this race's qualifying
+  pass; the ratings are read between the qualifying and race passes (the
+  `after_quali` hook), as `calibration.build_fields` does. Retirement counts
+  are from earlier races only.
+- **Features.** `features.build_all` runs over the data plus placeholder
+  result rows for the race (the cars and the grid, no outcome), so form and
+  circuit features come from earlier races only, and the qualifying
+  features from this weekend. The `y_` labels are left empty.
+- **Speed:** about 2 s for the features, a few ms for the models, about
+  60 ms for the simulation; cached per data and grid.
+
+`test_features_leakage.py` checks this path (`--pending-race`, default the
+latest race and 2024-6). It deletes race R's result from a copy of the data,
+so R is the copy's pending race. Built the app's way, R's row must equal
+the full data's:
+
+- with R's official grid, every one of the 94 after-qualifying features (ELO's
+  included) and ELO's inputs;
+- with the qualifying order, the full data's row put on the qualifying
+  order the way `quali_grid_check.py` scored it. So the app serves exactly
+  what was evaluated.
+
+### The grid before the race
+
+The after-qualifying features use the official starting grid
+(`results.grid`, after penalties). Jolpica has no pre-race grid: its
+`/qualifying` endpoint gives the qualifying classification, and the grid
+only comes with `/results` after the race. Over 2005-2022, 30% of cars
+started away from their qualifying position (a penalty, or one ahead of
+them), in 70% of races.
+
+`py quali_grid_check.py` (about 9 minutes) measures the cost, with the 6b /
+6c settings unchanged. Every race 2004 on, walk-forward, 10,000 simulations.
+Its official-grid run reproduces the cached xgb+hazard table exactly.
+
+- **A**: the official-grid models, fed the qualifying order as the grid
+  (grid features, ELO's grid step and ELO's simulated chances recomputed).
+- **B**: xgb + hazard retrained with the qualifying order as the grid.
+
+Difference from the official grid (positive = worse; 95% interval):
+
+| | win ll | podium ll | points ll | RPS |
+|---|---|---|---|---|
+| A, 2005-2022 | +0.015 (-0.008..+0.038) | +0.0035 (+0.0015..+0.0056) | +0.0006 (n.s.) | +0.0003 |
+| B, 2005-2022 | +0.030 (+0.003..+0.057) | +0.0043 (+0.0022..+0.0068) | +0.0009 (n.s.) | +0.0004 |
+| A, 2023-2026 | -0.005 (-0.052..+0.043) | +0.0049 (+0.0014..+0.0093) | -0.0004 (n.s.) | +0.0002 |
+| B, 2023-2026 | +0.027 (-0.025..+0.073) | +0.0054 (+0.0013..+0.0099) | -0.0003 (n.s.) | +0.0001 |
+
+- **The app uses A** (`ml_predict.PENDING_SUFFIX = ""`). It is better than
+  B on every score in both periods. Retraining without the grid throws
+  away what the penalties taught the model.
+- **The cost is small.** Podium log loss is +0.0035 / +0.0049
+  (significant). Winners, points and RPS show no clear change. The model
+  stays far ahead of ELO on the same qualifying order: winner log loss
+  1.370 vs 1.677 (2005-2022) and 1.113 vs 1.523 (2023+).
+- **Known penalties can be entered.** Under the Next race's "Grid
+  penalties", enter places dropped, or a start from the back or the pit
+  lane. The other cars move up, and the grid features and ELO's grid step
+  use the result.
+  - Example, checked in the app with Las Vegas 2026 as the pending race
+    (its result removed from a copy of the data). Antonelli took pole but
+    started 6th (5-place penalty), and Piastri went from 7th to 17th. On
+    the qualifying order the model gives Antonelli 43.7% to win and
+    Verstappen 29.6%. With the two penalties entered, it gives
+    Verstappen 52.0%, Norris 16.0%, Russell 12.0% and Antonelli 8.7%:
+    exactly the final models on the official grid. (Las Vegas is in the
+    final models' training data, so this is a consistency check, not a
+    forecast.)
+- B's models are saved as `models/xgb_qgrid_post_quali.*` and
+  `models/dnf_hazard_qgrid_post_quali.json` (`recommended: false`).
+  Setting `PENDING_SUFFIX = "_qgrid"` would switch to them.
+
+### Calibration
+
+`py backtest_ml_calibration.py` scores the walk-forward table, every race
+2004 on, against ELO after qualifying and the grid-slot table. It writes
+`output/ml_calibration_{scores,bands,finishers}_post_quali.csv` in the
+format of `backtest_calibration.py`'s files. The Calibration view shows
+them under Stage "After qualifying" → Model "ML".
+
+| | win ll | podium ll | points ll | RPS | DNF ll |
+|---|---|---|---|---|---|
+| ML, 2005-2022 | **1.355** | **0.2142** | **0.4630** | **0.1335** | **0.4678** |
+| ELO, 2005-2022 | 1.677 | 0.2422 | 0.4854 | 0.1389 | 0.4719 |
+| grid slot, 2005-2022 | 1.405 | 0.2379 | 0.5144 | 0.1432 | 0.4713 |
+| ML, 2023-2026 | **1.118** | **0.2071** | **0.4456** | **0.1159** | **0.3696** |
+| ELO, 2023-2026 | 1.523 | 0.2498 | 0.4805 | 0.1254 | 0.3724 |
+| grid slot, 2023-2026 | 1.265 | 0.2364 | 0.5198 | 0.1295 | 0.3699 |
+
+- The ML model is best on every score in both periods. On winners the
+  grid slot comes closest, and its gap is not significant on 2005-2022.
+- **Winners are better calibrated than ELO's.** ML favourites at 50-60%
+  won 58.5% (94 cases) and at 60-80% won 63.4% (41 cases), on 2005-2022.
+  ELO after qualifying rarely gives anyone over 60%.
+- **Podium favourites above 80% are still somewhat overconfident**:
+  0.866 predicted vs 0.817 actual (295 cases, 2005-2022). On 2023-2026 it
+  is 0.887 vs 0.878 (90 cases). ELO after qualifying: 0.857 vs 0.766
+  (1990-2022).
+
+### Files
+
+- `f1elo/ml_predict.py`: the quali-order grid, loading the final models,
+  `predict`, the pending race.
+- `quali_grid_check.py` → `output/quali_grid_scores_post_quali.csv` (every
+  predictor × period × score, against the official-grid ML model and
+  against ELO on the qualifying order), plus B's models with `--save`.
+- `backtest_ml_calibration.py` → `output/ml_calibration_*_post_quali.csv`.
 
 ## Notes vs. the original notebook
 

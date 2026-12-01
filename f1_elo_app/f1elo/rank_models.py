@@ -169,6 +169,14 @@ def load_stage(stage: str, cfg: EloConfig = DEFAULT_CONFIG, progress=None) -> St
             raise ValueError(f"features / predictions / fields rows differ ({c})")
     if not np.array_equal(X["y_finish"].to_numpy(), fields["finish"].to_numpy()):
         raise ValueError("features' y_finish differs from the fields' finish")
+    X = add_rank_columns(X)
+    p_dnf = cal.stage_dnf(fields, stage, cfg)
+    return StageData(stage, fields, elo, X, p_dnf, cfg, cal.data_fingerprint(df))
+
+
+def add_rank_columns(X: pd.DataFrame) -> pd.DataFrame:
+    """The columns the models use beyond the 6a table: q_pole, q_front_row
+    and q_log_grid (after qualifying) and elo_log_rank."""
     X = X.copy()
     if "q_grid_rank" in X:
         # The front of the grid counts more than a straight line in the
@@ -177,8 +185,7 @@ def load_stage(stage: str, cfg: EloConfig = DEFAULT_CONFIG, progress=None) -> St
         X["q_front_row"] = (X["q_grid_rank"] <= 2).astype(float)
         X["q_log_grid"] = np.log(X["q_grid_rank"].astype(float))
     X["elo_log_rank"] = np.log(X["elo_rank"].astype(float))
-    p_dnf = cal.stage_dnf(fields, stage, cfg)
-    return StageData(stage, fields, elo, X, p_dnf, cfg, cal.data_fingerprint(df))
+    return X
 
 
 def feature_columns(X: pd.DataFrame, stage: str) -> list[str]:

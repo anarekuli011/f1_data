@@ -431,6 +431,9 @@ def describe(report: dict) -> list[str]:
             extra.append(f"won by {e['winner']}")
         lines.append(f"New: {e['race']}: {', '.join(e['sessions'])}"
                      + (f" ({', '.join(extra)})" if extra else ""))
+        if "qualifying" in e["sessions"] and "race result" not in e["sessions"]:
+            lines.append(f"The after-qualifying prediction for {e['race']} is ready: "
+                         "Predictions view, Next race, After qualifying.")
     for e in report["corrected"]:
         lines.append(f"Corrected: {e['race']}: {', '.join(e['sessions'])}")
     if report["new_drivers"]:
