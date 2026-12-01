@@ -1323,18 +1323,29 @@ are mostly unknown since 2023.
     leaves winners and podium level.
   - The plain logit is a near-equal alternative on retirements, but it
     failed the end-to-end rule on podium Brier.
-- **Pre-race: `hazard` passes the rule** (with ELO's order:
-  `race_predictions_elo+hazard_pre.parquet`,
-  `models/dnf_hazard_pre.json`, race factor 0.05).
-  - The case is weaker than after qualifying. On 2023+ the retirement
-    gain is -0.0018 with an interval across 0, and winners are +0.0024
-    (-0.001..+0.005, not significant).
-  - Its gains on 2005-2022 are significant: points -0.0019, podium
-    -0.0007, RPS -0.0006. The 2023+ points and RPS gains are in the same
-    direction.
-  - Using it in both stages keeps 6d to one retirement model. If 2023+
-    winners matter most, keeping ELO's retirement model pre-race is the
-    cautious choice.
+- **Pre-race: keep ELO's retirement model** (decided 2026-12-01).
+  - `hazard` passes the rule pre-race too (with ELO's order:
+    `race_predictions_elo+hazard_pre.parquet`,
+    `models/dnf_hazard_pre.json`, race factor 0.05). Its `.json` files
+    are set to `recommended: false`.
+  - The gain is small. On 2005-2022, points log loss is -0.0019, podium
+    -0.0007 and RPS -0.0006. On 2023+, the retirement gain has an
+    interval across 0, and winners are +0.0024 (-0.001..+0.005, not
+    significant).
+  - Using it would mean building a pre-race feature row for the unrun
+    race. ELO's finishing order doesn't need one.
+- **How much the app's numbers change** (2023-2026 races, hazard vs ELO's
+  retirements, percentage points):
+
+  | | average change | 90% of cars within |
+  |---|---|---|
+  | P(DNF) | 2 | 4.5 |
+  | points chance | 1 | 2 |
+  | podium chance | 0.2 | 0.6 |
+  | win chance | 0.05 | 0.15 |
+
+  - The cost is negligible: about 1 ms per race for the hazard P(DNF),
+    against about 60 ms to simulate the race 10,000 times.
 - **For 6d.**
   - `dnf_models.read_table(order, dnf, stage)` returns the table, in
     exactly `cached_predictions`' format.
@@ -1350,8 +1361,10 @@ are mostly unknown since 2023.
     - P(DNF) = 1 - Π(1 - h_k).
     - Simulate with `dnf_race_corr` 0.05, the cars in ELO's pre-race
       order.
-  - Rerun `py train_dnf_models.py --models hazard` after new races (a few
-    minutes per stage).
+  - Rerun `py train_dnf_models.py --stage post_quali --models hazard`
+    after new races (a few minutes). A rerun sets `recommended` by the
+    rule again, so after a pre-race rerun, set the pre-race flag back to
+    false.
 
 ### Files (output/, gitignored)
 
