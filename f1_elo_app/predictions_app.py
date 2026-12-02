@@ -587,18 +587,49 @@ def entry_list_editor(mtimes, driver_labels, team_names) -> tuple | None:
     return tuple(current) if swaps else None
 
 
+def finish_summary(t: pd.DataFrame) -> pd.DataFrame:
+    """Per car, from its chances of P1 ... Pn and DNF (rows sum to 1):
+
+      projected   the predicted finishing order 1 ... n: cars ranked by their
+                  average position over every simulated race, a retirement
+                  counted behind all the finishers (ties by win chance)
+      likely      the middle half of the simulated outcomes: from the 25th
+                  to the 75th percentile, e.g. "P2–P5" ("DNF" past the
+                  finishing places)
+      range80     the same from the 10th to the 90th percentile
+    Positions are counted among the cars that finish, as everywhere."""
+    n = sum(c.startswith("P") and c[1:].isdigit() for c in t.columns)
+    P = t[[f"P{i + 1}" for i in range(n)] + [DNF]].to_numpy(float)
+    cum = np.cumsum(P, axis=1)
+    labels = np.array([f"P{i + 1}" for i in range(n)] + [DNF])
+
+    def quantile(q):
+        return labels[np.minimum((cum < q - 1e-9).sum(axis=1), n)]
+
+    def span(lo, hi):
+        a, b = quantile(lo), quantile(hi)
+        return [x if x == y else f"{x}–{y}" for x, y in zip(a, b)]
+
+    avg = (P * np.arange(1, n + 2)).sum(axis=1)
+    order = np.lexsort((-t["win"].to_numpy(float), avg))
+    projected = np.empty(len(t), int)
+    projected[order] = np.arange(1, len(t) + 1)
+    return pd.DataFrame({"projected": projected, "likely": span(0.25, 0.75),
+                         "range80": span(0.10, 0.90)}, index=t.index)
+
+
 def main_table(t: pd.DataFrame, info: dict, past: bool) -> None:
     pts = info["points_positions"]
     points_col = f"Points (top {pts})"
-    exp_col = "Exp. position (if classified)"
-    show = pd.DataFrame({"Driver": t["driver"], "Team": t["team"], "Win": t["win"],
+    fs = finish_summary(t)
+    show = pd.DataFrame({"Projected": fs["projected"].map(lambda k: f"P{k}"),
+                         "Driver": t["driver"], "Team": t["team"], "Win": t["win"],
                          "Podium": t["podium"], points_col: t["points"], "DNF": t[DNF],
-                         exp_col: t["exp_pos"]})
+                         "Likely finish": fs["likely"]})
     if past:
         show["Actual"] = t["actual"]
     chances = ["Win", "Podium", points_col, "DNF"]
-    styler = (show.style.format(pct, subset=chances)
-              .format("{:.1f}", subset=[exp_col], na_rep="–"))
+    styler = show.style.format(pct, subset=chances)
     if past:
         styler = styler.map(lambda a: "background-color: rgba(220, 20, 60, 0.14); "
                                       "font-weight: 600", subset=["Actual"])
@@ -613,9 +644,14 @@ def main_table(t: pd.DataFrame, info: dict, past: bool) -> None:
                     "2003-09, 10 since 2010).",
         "DNF": "Share of the simulated races not finishing. The chance that went in "
                "(P(DNF)) is under Inputs.",
-        exp_col: "Average finishing position over the simulated races where the car "
-                 "is classified. Retirements are left out, so a car that often retires "
-                 "can still show a good number here.",
+        "Projected": "The predicted finishing order: cars ranked by their average "
+                     f"position over the {sims} simulated races, a retirement counted "
+                     "behind every finisher. The single best guess at the order; that "
+                     "exact order almost never happens.",
+        "Likely finish": "The middle half of the simulated outcomes: a quarter of the "
+                         "time the car does better than the first place shown, a quarter "
+                         "of the time worse than the second (retirements included, as "
+                         "DNF). The one-driver section below has the wider 80% range.",
         "Actual": "What happened: the classified place (counted among the classified "
                   "cars) or DNF.",
     }
@@ -830,6 +866,10 @@ def page(sel: dict, driver_labels: dict) -> None:
         st.error(f"Couldn't build the predictions: {exc}")
         st.stop()
     t, info = res["table"], dict(res["info"], mtimes=mtimes, mm=mm)
+    # Rows in the projected finishing order (the heatmap and pickers too).
+    fs = finish_summary(t)
+    t = t.iloc[np.argsort(fs["projected"].to_numpy(), kind="stable")].reset_index(drop=True)
+    fs = finish_summary(t)
     past = not info["next"]
     ml = info["source"] == ML_SOURCE
 
@@ -901,10 +941,14 @@ def page(sel: dict, driver_labels: dict) -> None:
     with left:
         driver_chart(row, len(t), past)
     with right:
-        st.markdown(f"**{row['driver']}** · {row['team']}: win {pct(row['win'])}, "
-                    f"podium {pct(row['podium'])}, points {pct(row['points'])}, "
-                    f"expected position if classified {row['exp_pos']:.1f}"
-                    + (f"; actual **{row['actual']}**" if past else ""))
+        f = fs.iloc[ids.index(did)]
+        st.markdown(f"**{row['driver']}** · {row['team']}: projected **P{f['projected']}**; "
+                    f"win {pct(row['win'])}, podium {pct(row['podium'])}, points "
+                    f"{pct(row['points'])}"
+                    + (f"; actual **{row['actual']}**" if past else "")
+                    + f"\n\nLikely finish **{f['likely']}** (the middle half of the "
+                    f"simulated races); 80% of them **{f['range80']}**. Average position "
+                    f"when classified: {row['exp_pos']:.1f}.")
         dnf_story(row, stage, ml)
 
 

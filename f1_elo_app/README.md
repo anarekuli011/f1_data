@@ -105,12 +105,29 @@ page's caches are keyed on the data files, so they refresh after an update.
     models, or the next race from qualifying), and falls back to ELO with
     a note where the ML model can't predict (before 2004, missing model
     files).
-  - Main table: win, podium, points and DNF chances, and the expected
-    position if classified (retirements left out). The points column names
-    the season's scoring places, e.g. "Points (top 6)" before 2003. Tiny
-    chances show as "<0.1%", not 0.0%. Win is the exact chance per simulated
-    set of finishers (the `win` column). For past races, the actual result
-    is highlighted.
+  - Main table, in projected order: win, podium, points and DNF chances,
+    plus two position columns (`predictions_app.finish_summary`):
+    - **Projected**: the predicted finishing order 1 ... n. Cars are ranked
+      by their average position over all the simulated races, a
+      retirement counted behind every finisher, ties by win chance. It is
+      the single best guess at the order; that exact order almost never
+      happens. It can differ from the win order: a car that retires less
+      can be projected ahead of one with a slightly higher win chance.
+    - **Likely finish**: the middle half of the simulated outcomes (25th to
+      75th percentile, retirements included as DNF), e.g. "P2–P5". The
+      one-driver section adds the 80% range (10th to 90th) and the old
+      average position when classified.
+
+    These replaced "Exp. position (if classified)", an average that left out
+    retirements and gave the top drivers near-identical numbers (about 3
+    for both Antonelli and Verstappen), which read as "both finish 3rd". A
+    90% or 80% range in the table was too wide to tell drivers apart (the
+    top eight all P1–P7 to P2–DNF), and the most likely position misled
+    (both top drivers "P1"; a midfielder with spread-out chances "DNF").
+    The points column names the season's scoring places, e.g. "Points (top
+    6)" before 2003. Tiny chances show as "<0.1%", not 0.0%. Win is the exact
+    chance per simulated set of finishers (the `win` column). For past
+    races, the actual result is highlighted.
   - Inputs (collapsed): D, C, strength, P(DNF), the grid slot after
     qualifying, and the retirement counts.
   - Heatmap of every driver × P1 ... Pn plus DNF, with the actual results
