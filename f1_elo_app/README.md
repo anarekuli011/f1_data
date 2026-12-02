@@ -98,9 +98,8 @@ page's caches are keyed on the data files, so they refresh after an update.
     Stage: before or after qualifying. The next race has both stages once
     its qualifying is in the data ("Check for new races" fetches it);
     before that, before qualifying only.
-  - Model, after qualifying: "ML (XGBoost + hazard)" (default) or "ELO"
-    (see "The ML models in the app (step 6d)"). Before qualifying: ELO
-    only. "Compare with the other model" adds both models' win, podium,
+  - Model: "ML" (default) or "ELO", at both stages (see "The ML models in
+    the app (step 6d)"). "Compare with the other model" adds both models' win, podium,
     points and DNF chances side by side, with the differences. The page
     says which model made the numbers and how (walk-forward, final
     models, or the next race from qualifying), and falls back to ELO with
@@ -1413,58 +1412,106 @@ are mostly unknown since 2023.
 
 ## The ML models in the app (step 6d)
 
-After qualifying, the Predictions view uses the models steps 6b-6c chose:
-the `xgb` finishing order plus the `hazard` retirement model, in the same
-race simulation (shared race factor 0.05, cars drawn in ELO's pre-race
-order). "ELO" stays selectable for comparison. Before qualifying the app
-shows ELO only: no machine-learned model beat it.
+The Predictions view offers two models at both stages, "ML" (the default)
+and "ELO", so they can be compared. ML is a finishing-order model from 6b
+plus the `hazard` retirement model from 6c, in the same race simulation
+(shared race factor 0.05, cars drawn in ELO's pre-race order):
 
-`f1elo/ml_predict.py` does the work; the app reads it through
+| stage | finishing order | vs ELO |
+|---|---|---|
+| after qualifying | `xgb` (XGBoost rank:pairwise) | better on every score, both periods |
+| before qualifying | `ens_logit_catboost` (the mean of the rank-ordered logit's and CatBoost's calibrated scores) | a little better: significant on 2005-2022, not on 2023+ (below) |
+
+Before qualifying, 6b and 6c had kept ELO because the gains were small. On
+2026-12-02 the user chose to offer ML there too: its win, podium and points
+chances still differ from ELO's, and the two are worth seeing side by side.
+`f1elo/ml_predict.py` (`CHOSEN`) does the work; the app reads it through
 `predictions_app.load_predictions`, as before. A race is predicted one of
 four ways, and the page says which:
 
 | race | how | out of sample? |
 |---|---|---|
-| 2004 to the models' training end | the cached walk-forward table, `race_predictions_xgb+hazard_post_quali.parquet` (identical numbers to `dnf_models.read_table`) | yes: each season by models trained on the seasons before it |
-| after the training end, result in | the saved final models, `models/xgb_post_quali.*` and `models/dnf_hazard_post_quali.json`, on the race's feature row | yes: the race came after the training data |
-| the next race, qualifying in, no result yet | the same final models, on a feature row built from qualifying (below) | yes |
+| 2004 to the models' training end | the stage's cached walk-forward table, `race_predictions_xgb+hazard_post_quali.parquet` / `race_predictions_ens_logit_catboost+hazard_pre.parquet` (identical numbers in the app) | yes: each season by models trained on the seasons before it |
+| after the training end, result in | the saved final models in `models/` (`xgb_post_quali.*`; `ens_logit_catboost_pre.json` with `logit_pre.json` and `catboost_pre.*`; `dnf_hazard_<stage>.json`), on the race's feature row | yes: the race came after the training data |
+| the next race | the same final models, on a feature row built for the unrun race (below): before qualifying on its entry list, after qualifying from its qualifying | yes |
 | before 2004 | ELO, with a note: the walk-forward needs earlier seasons to train on | – |
 
 The final models were trained on 1990 to the latest race at training time.
 The model files only record the season (`"train": [1990, 2026]`), so the
 last race is read from the walk-forward table written in the same run (same
 `data` fingerprint): currently 2026 R21 Las Vegas. Newer races get a
-"trained through ..., N newer races" note in the sidebar.
+"trained through ..., N newer races" note in the sidebar; Qatar 2026 (R22)
+is the first, predicted by the final models at both stages.
 
 **A final-model race differs from its walk-forward version.** For example,
 Las Vegas 2026 (the last training race, so in-sample for the final models
-and only usable as a check): Verstappen win 52.0% final vs 55.1%
-walk-forward. The final models were trained on one more season (2026,
-including that race), and their temperature is fitted on every
+and only usable as a check): after qualifying, Verstappen win 52.0% final
+vs 55.1% walk-forward. The final models were trained on one more season
+(2026, including that race), and their temperature is fitted on every
 walk-forward season rather than the seasons before 2026. For a race after
 the training end, the final models are what the next walk-forward would
 use anyway, except that the walk-forward refits a season at a time.
 
+### Before qualifying
+
+The pre-race table didn't exist as one file: 6b's ensemble table has ELO's
+retirements and 6c's hazard table ELO's finishing order. `py
+backtest_ml_calibration.py --stage pre --build` combines them
+(`ml_predict.build_table`): the ensemble's strengths and season
+temperatures with the hazard model's walk-forward P(DNF), race factor 0.05.
+That is what `train_dnf_models.py --order ens_logit_catboost` would write,
+for every race both tables have (it first checks that the ensemble's
+strengths reproduce its own table exactly). Every race 2004 on:
+
+| | win ll | podium ll | points ll | RPS | DNF ll |
+|---|---|---|---|---|---|
+| ML, 2005-2022 | **1.728** | **0.2476** | **0.4931** | **0.1401** | **0.4689** |
+| ELO, 2005-2022 | 1.741 | 0.2505 | 0.4967 | 0.1410 | 0.4723 |
+| ML, 2023-2026 | **1.572** | **0.2589** | **0.4934** | **0.1284** | **0.3727** |
+| ELO, 2023-2026 | 1.581 | 0.2597 | 0.4948 | 0.1291 | 0.3744 |
+
+- ELO minus ML (positive = ML better), 2005-2022: podium +0.0029
+  (+0.0008..+0.0050), points +0.0037 (+0.0015..+0.0058), RPS +0.0009
+  (+0.0005..+0.0013), DNF +0.0034 (+0.0013..+0.0054); winners +0.013
+  (interval across 0).
+- On 2023-2026 every score favours ML, but no difference is significant
+  (podium +0.0008, -0.0023..+0.0041).
+- The combination does better than either part did alone in 6b / 6c (the
+  ensemble's 2023+ podium was level with ELO).
+- Podium favourites above 80%: 0.840 predicted vs 0.754 actual (122 cases,
+  2005-2022), overconfident like ELO's.
+
+The next race before qualifying uses the same entry list as ELO's
+prediction: the latest race's, with any seats changed. Its ELO columns equal
+`simulate.predict_next_race`'s exactly.
+
 ### Retraining
 
-Retrain after new races, so they join the walk-forward table and the final
+Retrain after new races, so they join the walk-forward tables and the final
 models see them (from the f1_elo_app folder):
 
 ```powershell
 py train_rank_models.py --stage post_quali --models xgb
 py train_dnf_models.py --stage post_quali --models hazard
+py backtest_ml_calibration.py --stage post_quali
+py train_rank_models.py --stage pre --models logit,catboost --ensembles logit+catboost
+py train_dnf_models.py --stage pre --models hazard
+py backtest_ml_calibration.py --stage pre --build
 ```
 
-About 6 and 5 minutes (timed here with the app running alongside). On the
-same data they rebuild the same models: identical temperatures, settings and
-race factor. The app's sidebar shows these commands when races have been
-added since the training end. (The full runs, every model and both stages,
-take about 25 minutes per script.)
+After qualifying: about 6 and 5 minutes. On the same data they rebuild the
+same models: identical temperatures, settings and race factor. Before
+qualifying: about 8.5, 3.5 and 1 minutes (on the data with Qatar added, so the
+retrained ensemble table includes it). When races have been added since the
+training end, the app's sidebar has a "How to retrain" button with the stage's
+commands. (The full runs, every model
+and both stages, take about 25 minutes per script.) The last command of
+each stage refreshes the Calibration view's ML numbers; `--build` also
+rebuilds the pre-race table from the two new ones.
 
-Then `py backtest_ml_calibration.py` (about a minute) refreshes the
-Calibration view's ML numbers. Until you retrain, newer races are predicted
-by the final models, which is still out of sample. Retraining once or twice
-a season is enough: one race adds about 1/700 to the training data.
+Until you retrain, newer races are predicted by the final models, which is
+still out of sample. Retraining once or twice a season is enough: one race
+adds about 1/700 to the training data.
 
 ### The next race after qualifying
 
@@ -1491,6 +1538,10 @@ table's rows were built, from data available after qualifying:
 latest race and 2024-6). It deletes race R's result from a copy of the data,
 so R is the copy's pending race. Built the app's way, R's row must equal
 the full data's:
+
+- before qualifying, on R's real entry list: every one of the 81 pre-race
+  features and ELO's inputs (the copy still has R's qualifying, which the
+  pre-race row must not use);
 
 - with R's official grid, every one of the 94 after-qualifying features (ELO's
   included) and ELO's inputs;
@@ -1550,11 +1601,12 @@ Difference from the official grid (positive = worse; 95% interval):
 
 ### Calibration
 
-`py backtest_ml_calibration.py` scores the walk-forward table, every race
-2004 on, against ELO after qualifying and the grid-slot table. It writes
-`output/ml_calibration_{scores,bands,finishers}_post_quali.csv` in the
-format of `backtest_calibration.py`'s files. The Calibration view shows
-them under Stage "After qualifying" → Model "ML".
+`py backtest_ml_calibration.py` (about 3 minutes for both stages) scores
+each stage's walk-forward table, every race 2004 on, against ELO at the
+same stage and, after qualifying, the grid-slot table. It writes
+`output/ml_calibration_{scores,bands,finishers}_<stage>.csv` in the format
+of `backtest_calibration.py`'s files. The Calibration view shows them
+under Model "ML". After qualifying:
 
 | | win ll | podium ll | points ll | RPS | DNF ll |
 |---|---|---|---|---|---|
@@ -1577,12 +1629,15 @@ them under Stage "After qualifying" → Model "ML".
 
 ### Files
 
-- `f1elo/ml_predict.py`: the quali-order grid, loading the final models,
-  `predict`, the pending race.
+- `f1elo/ml_predict.py`: the chosen models per stage (`CHOSEN`), loading
+  the final models (single models and ensembles), `predict`, the next race
+  (`pending_stage`, both stages), the quali-order grid and `build_table`.
 - `quali_grid_check.py` → `output/quali_grid_scores_post_quali.csv` (every
   predictor × period × score, against the official-grid ML model and
   against ELO on the qualifying order), plus B's models with `--save`.
-- `backtest_ml_calibration.py` → `output/ml_calibration_*_post_quali.csv`.
+- `backtest_ml_calibration.py` → `output/ml_calibration_*_<stage>.csv`, and
+  `output/race_predictions_ens_logit_catboost+hazard_pre.parquet` (+ `.json`)
+  when it is missing or with `--build`.
 
 ## Notes vs. the original notebook
 

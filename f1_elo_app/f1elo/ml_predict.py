@@ -1,23 +1,31 @@
 """Step 6d: the chosen machine-learned models, for the app.
 
-After qualifying, the app's ML prediction is the step 6b finishing order
-(``xgb``: XGBoost rank:pairwise) plus the step 6c retirement model
-(``hazard``) in the race simulation (shared race factor 0.05, cars drawn in
-ELO's pre-race order). Before qualifying the app keeps ELO: no ML model beat
-it. A race is predicted one of three ways:
+The app's ML prediction is a finishing-order model (step 6b) plus the
+hazard retirement model (step 6c) in the race simulation (shared race
+factor 0.05, cars drawn in ELO's pre-race order), per stage (``CHOSEN``):
 
-  walk-forward   races in the cached table (output/race_predictions_
-                 xgb+hazard_post_quali.parquet, 2004 to the models' training
-                 end): every season predicted by models trained on the
-                 seasons before it only.
+  post_quali  ``xgb`` (XGBoost rank:pairwise) + ``hazard``: better than
+              ELO on every score.
+  pre         ``ens_logit_catboost`` (the mean of the rank-ordered logit's
+              and CatBoost's calibrated scores, the only pre-race order
+              model that passed 6b's rule, narrowly) + ``hazard``: about
+              level with ELO; the app offers it next to ELO (decision
+              2026-12-02), so both can be compared.
+
+A race is predicted one of three ways:
+
+  walk-forward   races in the stage's cached table (output/race_predictions_
+                 <order>+hazard_<stage>.parquet, 2004 to the models'
+                 training end): every season predicted by models trained on
+                 the seasons before it only.
   final model    races added since (the sidebar update): predicted by the
                  saved final models (output/models/), which were trained on
                  every race up to the training end, so these races are
                  still out of sample.
-  pending        the next race once its qualifying is in the data but not
-                 its result: its feature row is built here
-                 (``pending_stage``) from earlier races plus that weekend's
-                 qualifying, and the ELO ratings after the engine's
+  next race      not run yet: its feature row is built here
+                 (``pending_stage``) from earlier races; after qualifying
+                 (once that weekend's qualifying is in the data) plus the
+                 qualifying and the ELO ratings after the engine's
                  qualifying pass.
 
 The grid. The after-qualifying features use the official starting grid
@@ -32,7 +40,7 @@ from __future__ import annotations
 
 import copy
 import json
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, replace
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -51,8 +59,15 @@ from .simulate import KEYS, N_SIMS, SEED, points_positions_for, season_points_po
 from .strength import _snapshot
 
 STAGE = "post_quali"
-ORDER, DNF_MODEL = "xgb", "hazard"
+# Per stage: (finishing-order model, retirement model).
+CHOSEN = {"post_quali": ("xgb", "hazard"), "pre": ("ens_logit_catboost", "hazard")}
+ORDER, DNF_MODEL = CHOSEN[STAGE]
 TABLE = dm.table_name(ORDER, DNF_MODEL)            # "xgb+hazard"
+
+
+def table_name(stage: str = STAGE) -> str:
+    """The stage's cached table name, e.g. "xgb+hazard"."""
+    return dm.table_name(*CHOSEN[stage])
 # The final models for a pending race (quali_grid_check.py --save): "" =
 # the official-grid models themselves, "_qgrid" = retrained on the
 # qualifying order.
@@ -166,15 +181,83 @@ def subset_stage(base: rm.StageData, rows) -> rm.StageData:
 # ---------------------------------------------------------------------------
 # The saved final models
 # ---------------------------------------------------------------------------
+BINARY = {"xgb": ".ubj", "xgb_pl": ".ubj", "catboost": ".cbm", "lgbm": ".lgb.txt"}
+
+
+class OrderModel:
+    """A saved finishing-order model: a single model (logit, XGBoost,
+    CatBoost, LightGBM) or an ensemble (the mean of its components' main
+    temperature x score). ``predict`` gives the raw score that ``temp``
+    turns into strengths."""
+
+    def __init__(self, name: str, meta: dict, members: list):
+        self.name, self.meta, self.members = name, meta, members
+        self.temp = rm.Temperature(**meta["temperature"])
+
+    def predict(self, base: rm.StageData) -> np.ndarray:
+        if self.meta.get("type") == "ensemble":
+            return np.mean([m.temp.t * m.predict(base) for m in self.members], axis=0)
+        return self.members[0].predict(base)
+
+
+def _model_dir() -> Path:
+    return config.OUTPUT_DIR / "models"
+
+
+def _load_single(name: str, stage: str):
+    """One saved rank model (rank_models.save_model) with its temperature
+    as ``.temp``. Raises FileNotFoundError if a file is missing."""
+    path = _model_dir() / f"{name}_{stage}.json"
+    meta = json.loads(path.read_text())
+    mp = meta["model"]
+    if mp.get("kind") == "logit":
+        p = mp["params"]
+        m = rm.LogitModel(p["terms"], p["lam"], p["indicators"], p["clip"])
+        m.design = rm.Design(**mp["design"])
+        m.beta = np.asarray(mp["beta"], float)
+    else:
+        n_iter = int(meta.get("iterations") or mp["iterations"])
+        m = rm.TreeModel(mp["kind"], mp["columns"], n_iter, mp["depth"], mp["lr"], mp["l2"],
+                         mp["loss"], mp["offset"], min_child=mp["min_child"],
+                         subsample=mp["subsample"], colsample=mp["colsample"], seed=mp["seed"])
+        binary = _model_dir() / f"{name}_{stage}{BINARY[mp['kind']]}"
+        if not binary.exists():
+            raise FileNotFoundError(binary)
+        if mp["kind"] == "catboost":
+            from catboost import CatBoost
+            m.model = CatBoost()
+            m.model.load_model(str(binary))
+        elif mp["kind"] == "lgbm":
+            import lightgbm as lgb
+            m.model = lgb.Booster(model_file=str(binary))
+        else:
+            import xgboost as xgb
+            m.model = xgb.Booster()
+            m.model.load_model(str(binary))
+    m.temp = rm.Temperature(**meta["temperature"])
+    return m, meta
+
+
+def load_order(name: str, stage: str) -> OrderModel:
+    meta = json.loads((_model_dir() / f"{name}_{stage}.json").read_text())
+    if meta.get("type") == "ensemble":
+        members = [_load_single(c, stage)[0] for c in meta["components"]]
+    else:
+        members = [_load_single(name, stage)[0]]
+    return OrderModel(name, meta, members)
+
+
 @dataclass
 class Models:
-    order: rm.TreeModel
-    temp: rm.Temperature
+    order: OrderModel
     hazard: dm.LogitDnf
     corr: float
     order_meta: dict
     dnf_meta: dict
-    files: list = field(default_factory=list)
+
+    @property
+    def temp(self) -> rm.Temperature:
+        return self.order.temp
 
     @property
     def train(self) -> list:
@@ -182,9 +265,18 @@ class Models:
 
 
 def model_files(stage: str = STAGE, suffix: str = "") -> list[Path]:
-    d = config.OUTPUT_DIR / "models"
-    return [d / f"{ORDER}{suffix}_{stage}.json", d / f"{ORDER}{suffix}_{stage}.ubj",
-            d / f"dnf_{DNF_MODEL}{suffix}_{stage}.json"]
+    """Every file the stage's final models are read from (for change
+    detection; a component's binary may not exist for a logit)."""
+    order, dnf = CHOSEN[stage]
+    d = _model_dir()
+    names = [order + suffix]
+    path = d / f"{order}{suffix}_{stage}.json"
+    if path.exists():
+        names += json.loads(path.read_text()).get("components", [])
+    out = []
+    for n in names:
+        out += [d / f"{n}_{stage}.json"] + [d / f"{n}_{stage}{ext}" for ext in sorted(set(BINARY.values()))]
+    return out + [d / f"dnf_{dnf}{suffix}_{stage}.json"]
 
 
 def hazard_from_dict(d: dict) -> dm.LogitDnf:
@@ -202,23 +294,16 @@ def hazard_from_dict(d: dict) -> dm.LogitDnf:
 
 
 def load_models(stage: str = STAGE, suffix: str = "") -> Models | None:
-    """The final xgb + hazard models (None if a file is missing)."""
-    files = model_files(stage, suffix)
-    if not all(p.exists() for p in files):
+    """The stage's final order + retirement models (None if a file is
+    missing)."""
+    order, dnf = CHOSEN[stage]
+    try:
+        om = load_order(order + suffix, stage)
+        dmeta = json.loads((_model_dir() / f"dnf_{dnf}{suffix}_{stage}.json").read_text())
+    except FileNotFoundError:
         return None
-    import xgboost as xgb
-    om = json.loads(files[0].read_text())
-    dmeta = json.loads(files[2].read_text())
-    mp = om["model"]
-    tm = rm.TreeModel(mp["kind"], mp["columns"], int(om.get("iterations") or mp["iterations"]),
-                      mp["depth"], mp["lr"], mp["l2"], mp["loss"], mp["offset"],
-                      min_child=mp["min_child"], subsample=mp["subsample"],
-                      colsample=mp["colsample"], seed=mp["seed"])
-    booster = xgb.Booster()
-    booster.load_model(str(files[1]))
-    tm.model = booster
-    return Models(tm, rm.Temperature(**om["temperature"]), hazard_from_dict(dmeta["model"]),
-                  float(dmeta["dnf_race_corr"]), om, dmeta, files)
+    return Models(om, hazard_from_dict(dmeta["model"]), float(dmeta["dnf_race_corr"]),
+                  om.meta, dmeta)
 
 
 def predict(base: rm.StageData, models: Models, n_sims: int = N_SIMS,
@@ -238,8 +323,8 @@ def predict(base: rm.StageData, models: Models, n_sims: int = N_SIMS,
 
 
 def read_table(stage: str = STAGE) -> tuple[pd.DataFrame | None, dict]:
-    """The cached walk-forward table and its .json."""
-    path = rm.table_path(TABLE, stage)
+    """The stage's cached walk-forward table and its .json."""
+    path = rm.table_path(table_name(stage), stage)
     meta = path.with_suffix(".json")
     info = json.loads(meta.read_text()) if meta.exists() else {}
     return (pd.read_parquet(path) if path.exists() else None), info
@@ -309,31 +394,45 @@ def _placeholder_results(race: dict, ent: pd.DataFrame, grid: dict, columns) -> 
 
 def pending_stage(race: dict, raw: dict, df: pd.DataFrame, engine, hist: pd.DataFrame,
                   grid: dict | None = None, cfg: EloConfig = DEFAULT_CONFIG,
-                  fcfg=DEFAULT_FEATURES, timings: dict | None = None) -> rm.StageData:
-    """The pending race as a one-race StageData (fields, ELO table,
-    features), from data the app has after qualifying only:
+                  fcfg=DEFAULT_FEATURES, timings: dict | None = None,
+                  stage: str = STAGE, entries: pd.DataFrame | None = None) -> rm.StageData:
+    """A race that hasn't been run as a one-race StageData (fields, ELO
+    table, features), from data available at ``stage``:
 
-      * ELO: ``engine`` (the engine after the latest race with results,
-        not changed here) runs the race's qualifying pass; the ratings are
+      * after qualifying (the pending race: qualifying in, no result):
+        ``engine`` (the engine after the latest race with results, not
+        changed here) runs the race's qualifying pass and the ratings are
         read between the qualifying and race passes (the engine's
-        ``after_quali`` hook), as calibration.build_fields does;
+        ``after_quali`` hook), as calibration.build_fields does; the cars
+        are the qualifying classification and ``grid`` ({driverId: slot})
+        defaults to the qualifying order;
+      * before qualifying: the ratings as they stand after the latest race
+        (as replay records them before a weekend), the cars ``entries``
+        (driverId, constructorId; e.g. the latest race's list), no grid;
       * retirement counts over the races before it (``hist``);
       * features: features.build_all over the data plus placeholder result
         rows for the race (the cars and the grid; no outcome), so form and
-        circuit features come from earlier races only, plus its qualifying;
-      * ``grid``: {driverId: slot}; default the qualifying order.
+        circuit features come from earlier races only.
     Columns starting y_ (the race's labels) are left empty."""
     import time
     t0 = time.perf_counter()
     lap = (lambda k: timings.__setitem__(k, round(time.perf_counter() - t0, 3))
            if timings is not None else None)
     rid, year, rnd = race["raceId"], race["year"], race["round"]
-    ent = pending_entries(raw, rid)
-    if grid is None:
-        grid = penalised_grid(dict(zip(ent["driverId"], ent["q_pos"])))
+    if rid is None or not race.get("name"):
+        raise ValueError("the next race isn't on the calendar (races.csv) yet")
+    if stage == STAGE:
+        ent = pending_entries(raw, rid)
+        if grid is None:
+            grid = penalised_grid(dict(zip(ent["driverId"], ent["q_pos"])))
+    else:
+        ent = entries[["driverId", "constructorId"]].drop_duplicates("driverId").copy()
+        ent["q_pos"] = np.nan
+        grid = {d: 0 for d in ent["driverId"]}
+    ent = ent.reset_index(drop=True)
     n = len(ent)
 
-    # ELO after the qualifying pass.
+    # ELO: after the qualifying pass, or as it stands before the weekend.
     ph = pd.DataFrame({"raceId": rid, "driverId": ent["driverId"],
                        "constructorId": ent["constructorId"],
                        "grid": [grid[d] for d in ent["driverId"]],
@@ -348,8 +447,12 @@ def pending_stage(race: dict, raw: dict, df: pd.DataFrame, engine, hist: pd.Data
         eng.constructor_elo.setdefault(c, init)
         eng.highest_constructor.setdefault(c, init)
     snaps = []
-    eng.process_ordered(year, rnd, quali, result, after_quali=lambda: snaps.append(
-        _snapshot(eng, rid, year, rnd, quali, result, cfg.finish_car_weight)))
+    take = lambda: snaps.append(_snapshot(eng, rid, year, rnd, quali, result,  # noqa: E731
+                                          cfg.finish_car_weight))
+    if stage == STAGE:
+        eng.process_ordered(year, rnd, quali, result, after_quali=take)
+    else:
+        take()
     lap("elo_replay")
 
     # Retirement counts (earlier races only) and the fields.
@@ -367,7 +470,7 @@ def pending_stage(race: dict, raw: dict, df: pd.DataFrame, engine, hist: pd.Data
     f["finish"] = 0
     f["points_positions"] = points_positions_for(year, season_points_positions(df, cfg))
     fields = f[cal.FIELD_COLUMNS].reset_index(drop=True)
-    elo = elo_simulation(fields, STAGE, cfg)
+    elo = elo_simulation(fields, stage, cfg)
     lap("elo_simulation")
 
     # Features: the data plus placeholder results for this race.
@@ -380,13 +483,71 @@ def pending_stage(race: dict, raw: dict, df: pd.DataFrame, engine, hist: pd.Data
     elo_rows = elo[KEYS + ["points_positions"] + list(F.ELO_COLUMNS)].rename(columns=F.ELO_COLUMNS)
     elo_rows.insert(3, "entry", elo_rows.groupby(KEYS).cumcount().to_numpy())
     elo_rows["_pred_row"] = np.arange(len(elo_rows))
-    X = F.select_stage(F.build_all(raw_p, fcfg, cfg, elo_rows), STAGE)
+    X = F.select_stage(F.build_all(raw_p, fcfg, cfg, elo_rows), stage)
     X = X[X["raceId"] == rid].reset_index(drop=True)
     if not np.array_equal(X["driverId"].to_numpy(), fields["driverId"].to_numpy()):
-        raise ValueError("the pending race's features and fields rows differ")
+        raise ValueError("the race's features and fields rows differ")
     for c in X.columns:
         if c.startswith("y_"):
             X[c] = np.nan
-    X = regrid_features(X, fields["grid"])
+    X = regrid_features(X, fields["grid"]) if stage == STAGE else rm.add_rank_columns(X)
     lap("features")
-    return rm.StageData(STAGE, fields, elo, X, elo["p_dnf"].to_numpy(float), cfg)
+    return rm.StageData(stage, fields, elo, X, elo["p_dnf"].to_numpy(float), cfg)
+
+
+# ---------------------------------------------------------------------------
+# The stage's walk-forward table, from 6b's and 6c's
+# ---------------------------------------------------------------------------
+# The order whose 6c table carries the retirement model's walk-forward P(DNF)
+# (6c simulated the hazard model with xgb after qualifying, ELO pre-race).
+DNF_TABLE_ORDER = {"post_quali": "xgb", "pre": "elo"}
+
+
+def build_table(base: rm.StageData, stage: str, n_sims: int = N_SIMS,
+                seed: int | None = SEED) -> tuple[pd.DataFrame, dict]:
+    """The stage's ML table (CHOSEN order + retirement model) from the two
+    walk-forward tables: 6b's order table (its strengths and each season's
+    temperatures, rank_models_temperatures_<stage>.csv) and the P(DNF) of
+    6c's table for the retirement model, simulated with that model's race
+    factor, cars in ELO's pre-race order: what train_dnf_models.py --order
+    writes, for the races both tables have. Also checks that the order
+    table's own retirements (ELO's) reproduce it exactly."""
+    order, dnf = CHOSEN[stage]
+    t_o, t_d = rm.read_table(order, stage), dm.read_table(DNF_TABLE_ORDER[stage], dnf, stage)
+    if t_o is None or t_d is None:
+        raise FileNotFoundError(f"need race_predictions_{order}_{stage} and "
+                                f"race_predictions_{dm.table_name(DNF_TABLE_ORDER[stage], dnf)}_"
+                                f"{stage} in output/")
+    i_o = json.loads(rm.table_path(order, stage).with_suffix(".json").read_text())
+    i_d = json.loads(rm.table_path(dm.table_name(DNF_TABLE_ORDER[stage], dnf), stage)
+                     .with_suffix(".json").read_text())
+    f = base.fields
+    rows = (f["raceId"].isin(set(t_o["raceId"])) & (f["year"] >= int(t_o["year"].min()))).to_numpy()
+    d = t_d[t_d["raceId"].isin(set(t_o["raceId"]))]
+    for t in (t_o, d):
+        if not (np.array_equal(t["raceId"].to_numpy(), f["raceId"].to_numpy()[rows])
+                and np.array_equal(t["driverId"].to_numpy(), f["driverId"].to_numpy()[rows])):
+            raise ValueError("a walk-forward table's rows differ from the data (rerun 6b / 6c)")
+    cfg = base.cfg
+    x = np.full(len(f), np.nan)
+    x[rows] = t_o["strength"].to_numpy(float) * rm.LN10 / cfg.finish_scale
+    tt = pd.read_csv(config.OUTPUT_DIR / f"rank_models_temperatures_{stage}.csv")
+    temps = {int(r.season): rm.Temperature(r.t, r.t_top, int(r.top_places), int(r.fit_places))
+             for r in tt[tt["model"] == order].itertuples()}
+    check, _ = rm.simulate_model(base, x, temps, rows, n_sims, seed)
+    pc = [c for c in t_o.columns if c.startswith("P") and c[1:].isdigit()]
+    gap = float(np.abs(check[pc].to_numpy(float) - t_o[pc].to_numpy(float)).max())
+    if gap > 1e-12:
+        raise ValueError(f"the {order} table isn't reproduced by its strengths (max gap {gap})")
+    p = np.asarray(base.p_dnf, float).copy()
+    p[rows] = d["p_dnf"].to_numpy(float)
+    corr = float(i_d["dnf_race_corr"])
+    run = replace(base, p_dnf=p, cfg=replace(cfg, dnf_race_corr=corr))
+    table, _ = rm.simulate_model(run, x, temps, rows, n_sims, seed)
+    info = {"stage": stage, "type": "order+dnf", "order": order, "dnf": dnf,
+            "dnf_race_corr": corr, "data": i_o.get("data"), "sims": n_sims, "seed": seed,
+            "train": i_o.get("train"), "score_period": i_o.get("score_period"),
+            "first_table_season": int(t_o["year"].min()), "recommended": True,
+            "built_from": [f"race_predictions_{order}_{stage}",
+                           f"race_predictions_{dm.table_name(DNF_TABLE_ORDER[stage], dnf)}_{stage}"]}
+    return table, info

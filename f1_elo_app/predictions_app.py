@@ -6,11 +6,13 @@ simulation (f1elo/simulate.py), with one of two models:
   ELO   step 4's cached tables for past races (f1elo/calibration.py,
         output/race_predictions_<stage>.parquet); the next race simulated
         here (simulate.predict_next_race).
-  ML    after qualifying only: XGBoost finishing order + hazard retirements
-        (steps 6b-6c, f1elo/ml_predict.py): the cached walk-forward table
-        (2004 to the models' training end), the saved final models for
-        races added since, and for the next race once its qualifying is in
-        (built from qualifying, with grid penalties the user can enter).
+  ML    a finishing-order model + the hazard retirement model (steps
+        6b-6c, f1elo/ml_predict.py): XGBoost after qualifying, the logit +
+        CatBoost ensemble before. The cached walk-forward tables (2004 to
+        the models' training end), the saved final models for races added
+        since and for the next race (before qualifying on its entry list;
+        after qualifying once its qualifying is in, with grid penalties the
+        user can enter).
 
 Every page reads predictions through ``load_predictions``, which returns the
 standard table (one row per car: the inputs, P1 ... Pn, DNF, win, podium,
@@ -35,7 +37,7 @@ from f1elo.backtest import prepare_races
 from f1elo.data_loader import build_race_frame, load_data, load_raw
 from f1elo.reliability import entry_history, features, next_race_dnf_chances
 from f1elo.simulate import DNF, KEYS, N_SIMS, predict_next_race
-from f1elo.strength import add_names, ratings_now
+from f1elo.strength import add_names, next_race, ratings_now
 
 CFG = config.DEFAULT_CONFIG
 state = st.session_state
@@ -63,11 +65,29 @@ STATE_KEYS = ("pred:mode", "pred:year", "pred:race", "pred:stage", "pred:driver"
               "pred:seat", "pred:new_driver", "pred:stage_next", "pred:model",
               "pred:compare", "cal:stage", "cal:period", "cal:predictor", "cal:model")
 ELO_SOURCE = "ELO simulation"
-ML_SOURCE = "ML (XGBoost + hazard)"
-MODEL_OPTIONS = {"ML (XGBoost + hazard)": ML_SOURCE, "ELO": ELO_SOURCE}
-TRAIN_COMMANDS = ("py train_rank_models.py --stage post_quali --models xgb\n"
-                  "py train_dnf_models.py --stage post_quali --models hazard")
-TRAIN_TIME = "about 12 minutes for both"
+ML_SOURCE = "ML"
+MODEL_OPTIONS = {"ML": ML_SOURCE, "ELO": ELO_SOURCE}
+ML_NAME = {"post_quali": "XGBoost finishing order + hazard retirement model",
+           "pre": "logit + CatBoost finishing order + hazard retirement model"}
+MODEL_HELP = {
+    "post_quali": "ML: XGBoost finishing order + hazard retirement model (steps 6b-6c), "
+                  "better than ELO on every score after qualifying. ELO: the rating "
+                  "simulation.",
+    "pre": "ML: the mean of a rank-ordered logit and CatBoost for the finishing order + "
+           "the hazard retirement model (steps 6b-6c). Before qualifying it is only a "
+           "little better than ELO (clearly on 2005-2022, not significantly on 2023+), so "
+           "the two mostly agree. ELO: the rating simulation."}
+# Retraining the app's ML models, per stage, and how long it takes.
+RETRAIN = {"post_quali": ["py train_rank_models.py --stage post_quali --models xgb",
+                          "py train_dnf_models.py --stage post_quali --models hazard",
+                          "py backtest_ml_calibration.py --stage post_quali"],
+           "pre": ["py train_rank_models.py --stage pre --models logit,catboost "
+                   "--ensembles logit+catboost",
+                   "py train_dnf_models.py --stage pre --models hazard",
+                   "py backtest_ml_calibration.py --stage pre --build"]}
+RETRAIN_TIME = {"post_quali": "about 12 minutes", "pre": "about 13 minutes"}
+TRAIN_COMMANDS = "\n".join(RETRAIN["post_quali"] + RETRAIN["pre"])
+TRAIN_TIME = "about 25 minutes for both stages"
 MISSING_ML = ("The ML model files aren't in output/ (they aren't in git). Create them from "
               f"the f1_elo_app folder ({TRAIN_TIME}):")
 HIGHLIGHT = "crimson"     # the actual result, in the heatmap and the bar chart
@@ -137,7 +157,7 @@ def elo_simulation(mtimes: tuple, stage: str, race_id, entries, grid=None, mm=()
     pending race) on its qualifying entry list and ``grid``."""
     data = race_data(mtimes)
     if race_id is None and stage == "post_quali":
-        return _pending_table(mtimes, grid, None)
+        return _next_table(mtimes, stage, grid, None, None)
     if race_id is None:
         ent = (None if entries is None
                else pd.DataFrame(list(entries), columns=["driverId", "constructorId"]))
@@ -173,29 +193,31 @@ class Unavailable(Exception):
 
 
 def model_mtimes() -> tuple:
-    """Modification times of the ML table and model files (a retrain gives
-    the ML caches new keys)."""
-    path = rm.table_path(mp.TABLE, "post_quali")
-    files = [path, path.with_suffix(".json"), *mp.model_files(),
-             *mp.model_files(suffix=mp.PENDING_SUFFIX)]
+    """Modification times of the ML tables and model files of both stages
+    (a retrain gives the ML caches new keys)."""
+    files = []
+    for stage in ("post_quali", "pre"):
+        path = rm.table_path(mp.table_name(stage), stage)
+        files += [path, path.with_suffix(".json"), *mp.model_files(stage)]
+    files += mp.model_files("post_quali", mp.PENDING_SUFFIX)
     return tuple(p.stat().st_mtime if p.exists() else 0.0 for p in files)
 
 
-@st.cache_resource(max_entries=2, show_spinner="Loading the ML models…")
-def ml_models(mm: tuple, suffix: str = "") -> mp.Models | None:
-    return mp.load_models(suffix=suffix)
+@st.cache_resource(max_entries=4, show_spinner="Loading the ML models…")
+def ml_models(mm: tuple, stage: str, suffix: str = "") -> mp.Models | None:
+    return mp.load_models(stage, suffix)
 
 
-@st.cache_resource(max_entries=1, show_spinner="Loading the ML predictions…")
-def ml_table(mm: tuple) -> dict:
-    t, info = mp.read_table()
+@st.cache_resource(max_entries=2, show_spinner="Loading the ML predictions…")
+def ml_table(mm: tuple, stage: str) -> dict:
+    t, info = mp.read_table(stage)
     return {"table": t, "info": info, "ids": set() if t is None else set(t["raceId"])}
 
 
-@st.cache_resource(max_entries=1, show_spinner="Building the after-qualifying features of every "
-                   "race (after new data this takes about 2 minutes, once)…")
-def ml_stage(mtimes: tuple) -> rm.StageData:
-    return rm.load_stage("post_quali")
+@st.cache_resource(max_entries=2, show_spinner="Building the features of every race (after "
+                   "new data this takes about 2 minutes, once)…")
+def ml_stage(mtimes: tuple, stage: str) -> rm.StageData:
+    return rm.load_stage(stage)
 
 
 @st.cache_resource(max_entries=1, show_spinner="Replaying the engine through the latest race…")
@@ -220,20 +242,35 @@ def pending_info(mtimes: tuple) -> dict | None:
     return {"race": race, "entries": mp.pending_entries(raw, race["raceId"])}
 
 
-@st.cache_resource(max_entries=8, show_spinner="Building the next race's after-qualifying "
-                   "features from its qualifying (about 2 s)…")
-def pending_stage_data(mtimes: tuple, grid: tuple | None) -> rm.StageData:
+def _plain(d: dict) -> dict:
+    return {k: (v.item() if hasattr(v, "item") else v) for k, v in d.items()}
+
+
+@st.cache_resource(max_entries=8, show_spinner="Building the next race's features (about 2 s)…")
+def next_stage_data(mtimes: tuple, stage: str, grid: tuple | None = None,
+                    entries: tuple | None = None) -> rm.StageData:
+    """The next race as a StageData: after qualifying from its qualifying
+    (and ``grid``), before qualifying on ``entries`` (default: the latest
+    race's entry list, as ELO's next-race prediction)."""
     data = race_data(mtimes)
-    race = pending_info(mtimes)["race"]
+    if stage == "post_quali":
+        race = pending_info(mtimes)["race"]
+        ent = None
+    else:
+        race = _plain(next_race(prepared_races(mtimes)))
+        ent = pd.DataFrame(list(entries or latest_entries(mtimes)),
+                           columns=["driverId", "constructorId"])
     return mp.pending_stage(race, feature_data(mtimes), data["df"], engine_now(mtimes),
-                            data["hist"], dict(grid) if grid else None, CFG)
+                            data["hist"], dict(grid) if grid else None, CFG, stage=stage,
+                            entries=ent)
 
 
-@st.cache_data(max_entries=4, show_spinner=False)
-def ml_status(mtimes: tuple, mm: tuple) -> dict:
-    """What the ML models cover: the first season of the walk-forward
-    table, the last race they were trained on, and the races since."""
-    tab, models = ml_table(mm), ml_models(mm)
+@st.cache_data(max_entries=8, show_spinner=False)
+def ml_status(mtimes: tuple, mm: tuple, stage: str) -> dict:
+    """What the stage's ML models cover: the first season of the
+    walk-forward table, the last race they were trained on, and the races
+    since."""
+    tab, models = ml_table(mm, stage), ml_models(mm, stage)
     out = {"table": tab["table"] is not None, "models": models is not None,
            "first": None, "through": None, "newer": 0}
     if tab["table"] is not None:
@@ -257,53 +294,60 @@ def _elo_dnf(t: pd.DataFrame, elo: pd.DataFrame) -> pd.DataFrame:
     return t.assign(elo_p_dnf=t["driverId"].map(m).to_numpy(float))
 
 
-def _pending_table(mtimes: tuple, grid, models: mp.Models | None) -> dict:
-    """The pending race (qualifying in, no result) with the ML models or,
-    ``models`` None, ELO."""
+def _next_table(mtimes: tuple, stage: str, grid, entries, models: mp.Models | None) -> dict:
+    """The next race with the ML models or, ``models`` None, ELO (after
+    qualifying only: before qualifying ELO's next race is
+    simulate.predict_next_race)."""
     data = race_data(mtimes)
-    pend = pending_info(mtimes)
-    if pend is None:
+    if stage == "post_quali" and pending_info(mtimes) is None:
         raise Unavailable("The next race's qualifying isn't in the data yet.")
-    race = pend["race"]
-    sd = pending_stage_data(mtimes, grid)
+    try:
+        sd = next_stage_data(mtimes, stage, grid, entries)
+    except ValueError as exc:
+        raise Unavailable(f"No ML prediction for the next race: {exc}. Showing ELO.") from exc
+    race = _plain(sd.fields.iloc[0][["raceId", "year", "round", "name"]].to_dict())
     t = mp.predict(sd, models) if models is not None else sd.elo
     t = _elo_dnf(calibration.race_table(t, race["raceId"]), sd.elo)
-    ent = sd.fields[["driverId", "constructorId"]]
-    rel = next_race_dnf_chances(ent, hist=data["hist"], cfg=CFG, race_id=race["raceId"],
-                                year=race["year"], rnd=race["round"])
+    rel = next_race_dnf_chances(sd.fields[["driverId", "constructorId"]], hist=data["hist"],
+                                cfg=CFG, race_id=race["raceId"], year=race["year"],
+                                rnd=race["round"])
     t = add_names(_with_counts(t, rel), data["raw"])
-    info = {**race, "points_positions": int(t["points_positions"].iloc[0]), "next": True,
-            "pending": True, "kind": "pending", "grid_changed": bool(grid)}
+    dates = data["raw"]["races"].set_index("raceId")["date"]
+    info = {**race, "date": dates.get(race["raceId"]),
+            "points_positions": int(t["points_positions"].iloc[0]), "next": True,
+            "kind": "next", "grid_changed": bool(grid)}
+    if stage == "pre":
+        latest_id, year, rnd, _, _ = prepared_races(mtimes)[-1]
+        latest_name = data["df"].loc[data["df"]["raceId"] == latest_id, "name"].iloc[0]
+        info["entries_from"] = f"{year} R{rnd} {latest_name}"
     out = _standard(t, len(t))
     out["actual"] = None
     return {"table": out, "info": info}
 
 
 def ml_simulation(mtimes: tuple, stage: str, race_id, entries, grid=None, mm=()) -> dict:
-    """XGBoost finishing order + hazard retirements (after qualifying)."""
-    if stage != "post_quali":
-        raise Unavailable("Before qualifying the app uses ELO: no machine-learned model "
-                          "beat it (steps 6b-6c).")
+    """The stage's ML models (ml_predict.CHOSEN)."""
+    suffix = mp.PENDING_SUFFIX if (race_id is None and stage == "post_quali") else ""
     if race_id is None:
-        models = ml_models(mm, mp.PENDING_SUFFIX)
+        models = ml_models(mm, stage, suffix)
         if models is None:
             raise Unavailable(MISSING_ML)
-        return _pending_table(mtimes, grid, models)
+        return _next_table(mtimes, stage, grid, entries, models)
     data = race_data(mtimes)
-    tab = ml_table(mm)
+    tab = ml_table(mm, stage)
     if tab["table"] is None:
         raise Unavailable(MISSING_ML)
     elo = calibration.race_table(all_predictions(mtimes, stage), race_id)
     if race_id in tab["ids"]:
         t = calibration.race_table(tab["table"], race_id)
         return _past(_elo_dnf(t, elo), race_id, data, kind="walk-forward")
-    status = ml_status(mtimes, mm)
+    status = ml_status(mtimes, mm, stage)
     year, rnd = int(elo["year"].iloc[0]), int(elo["round"].iloc[0])
     through = status["through"]
     if status["first"] and year < status["first"]:
         raise Unavailable(f"The ML predictions start in {status['first']}: the walk-forward "
                           "needs earlier seasons to train on. Showing ELO.")
-    models = ml_models(mm)
+    models = ml_models(mm, stage)
     if models is None or through is None:
         raise Unavailable(MISSING_ML if models is None else
                           "This race isn't in the ML table and the models' training end "
@@ -311,7 +355,7 @@ def ml_simulation(mtimes: tuple, stage: str, race_id, entries, grid=None, mm=())
     if (year, rnd) <= (through["year"], through["round"]):
         raise Unavailable("This race isn't in the ML table although the models were trained "
                           "past it. Showing ELO.")
-    base = ml_stage(mtimes)
+    base = ml_stage(mtimes, stage)
     rows = (base.fields["raceId"] == race_id).to_numpy()
     t = mp.predict(mp.subset_stage(base, rows), models)
     t = _elo_dnf(calibration.race_table(t, race_id), elo)
@@ -418,28 +462,20 @@ def sidebar() -> dict:
             st.caption(f"{pend['race']['name']}: qualifying is in, the race isn't.")
 
     st.header("Model")
-    source, compare = ELO_SOURCE, False
-    if stage == "pre":
-        st.caption("ELO only before qualifying: no machine-learned model beat it "
-                   "(steps 6b-6c tried a logit, CatBoost, XGBoost, LightGBM and ensembles).")
-    else:
-        source = MODEL_OPTIONS[choice("Model", list(MODEL_OPTIONS), "pred:model",
-                                      label_visibility="collapsed",
-                                      help="ML: XGBoost finishing order + hazard retirement "
-                                           "model (steps 6b-6c), better than ELO on every "
-                                           "score after qualifying. ELO: the rating "
-                                           "simulation, for comparison.")]
-        compare = st.toggle("Compare with the other model", key="pred:compare",
-                            help="Adds a table of both models' win, podium, points and "
-                                 "DNF chances for this race, with the differences.")
-        ml_caption(mtimes, mm)
+    source = MODEL_OPTIONS[choice("Model", list(MODEL_OPTIONS), "pred:model",
+                                  label_visibility="collapsed", help=MODEL_HELP[stage])]
+    compare = st.toggle("Compare with the other model", key="pred:compare",
+                        help="Adds a table of both models' win, podium, points and "
+                             "DNF chances for this race, with the differences.")
+    ml_caption(mtimes, mm, stage)
     return {"race_id": race_id, "stage": stage, "mtimes": mtimes, "mm": mm,
             "source": source, "compare": compare}
 
 
-def ml_caption(mtimes: tuple, mm: tuple) -> None:
-    """Which races the ML models cover, and whether they need retraining."""
-    s = ml_status(mtimes, mm)
+def ml_caption(mtimes: tuple, mm: tuple, stage: str) -> None:
+    """Which races the stage's ML models cover, and whether they need
+    retraining."""
+    s = ml_status(mtimes, mm, stage)
     if not (s["table"] and s["models"]):
         st.caption("ML model files missing: ELO is shown (see the page for the commands).")
         return
@@ -452,9 +488,13 @@ def ml_caption(mtimes: tuple, mm: tuple) -> None:
            f"{trained} ({t['name'].replace(' Grand Prix', ' GP')}).")
     if s["newer"]:
         msg += (f" **{s['newer']} newer race{'s' if s['newer'] > 1 else ''}** "
-                "predicted by the final models (still out of sample). Retrain to fold "
-                f"them in ({TRAIN_TIME}): `{TRAIN_COMMANDS.replace(chr(10), '` then `')}`.")
+                "predicted by the final models (still out of sample).")
     st.caption(msg)
+    if s["newer"]:
+        with st.popover("How to retrain", width="stretch"):
+            st.caption(f"From the f1_elo_app folder ({RETRAIN_TIME[stage]}); the newer races "
+                       "then join the walk-forward table:")
+            st.code("\n".join(RETRAIN[stage]), language="powershell")
 
 
 def grid_editor(mtimes: tuple) -> tuple | None:
@@ -610,7 +650,7 @@ def inputs_table(t: pd.DataFrame, stage: str, ml: bool = False) -> None:
         "C (car)": st.column_config.Column(help="The constructor's ELO rating at the same moment."),
         strength: st.column_config.Column(
             help=("The ML model's strength, in the same rating points as ELO's: "
-                  "S = t × XGBoost score × 525 / ln 10, the temperature t fitted on earlier "
+                  "S = t × the model's score × 525 / ln 10, the temperature t fitted on earlier "
                   "seasons. A higher strength finishes ahead more often." if ml else
                   "What the finishing order is drawn from (Plackett-Luce): a higher "
                   "strength finishes ahead more often.")),
@@ -720,8 +760,9 @@ def dnf_story(row: pd.Series, stage: str, ml: bool = False) -> None:
         "The race is split into lap 1 and four quarters of race distance, with a chance "
         "of retiring in each for a car still running. Those come from ELO's retirement "
         "chance (below), the era's level, the team's and driver's records, the circuit's "
-        "lap-1 and retirement history, the ratings and the grid slot "
-        f"({slot}: the front of the grid retires less, most of all on lap 1).\n\n"
+        "lap-1 and retirement history and the ratings"
+        + (f", and the grid slot ({slot}: the front of the grid retires less, most of all "
+           "on lap 1)" if stage == "post_quali" else "") + ".\n\n"
         f"ELO's retirement model gives **{pct(elo_p)}**:\n" + "\n".join(lines))
 
 
@@ -729,20 +770,20 @@ def model_text(info: dict) -> str:
     """Which model made the numbers, and how (out of sample)."""
     if info["source"] == ELO_SOURCE:
         return "**Model: ELO** rating simulation (steps 3-4)."
-    out = ("**Model: ML**, XGBoost finishing order + hazard retirement model "
-           "(steps 6b-6c), in the same race simulation. ")
+    out = (f"**Model: ML**, {ML_NAME[info['stage']]} (steps 6b-6c), in the same race "
+           "simulation. ")
     kind = info.get("kind")
     if kind == "walk-forward":
         out += (f"Walk-forward prediction: the models were trained on races up to "
                 f"{info['year'] - 1} only.")
     elif kind == "final":
-        s = ml_status(info["mtimes"], info["mm"])["through"]
+        s = ml_status(info["mtimes"], info["mm"], info["stage"])["through"]
         out += (f"Predicted by the final models, trained through {s['year']} R{s['round']}; "
                 "this race came later, so it's still out of sample. It joins the "
                 "walk-forward table at the next retrain.")
-    elif kind == "pending":
-        out += ("The race hasn't been run: the features come from earlier races and this "
-                "weekend's qualifying.")
+    elif kind == "next":
+        out += ("The race hasn't been run: the features come from earlier races"
+                + (" and this weekend's qualifying." if info["stage"] == "post_quali" else "."))
     return out
 
 
@@ -815,7 +856,7 @@ def page(sel: dict, driver_labels: dict) -> None:
                "podium %, then win % (see the Calibration view).")
 
     main_table(t, info, past)
-    if sel.get("compare") and stage == "post_quali":
+    if sel.get("compare"):
         other_src = ELO_SOURCE if ml else ML_SOURCE
         other = load_predictions(mtimes, stage, race_id, entries, other_src, grid, mm)
         st.subheader("ML vs ELO")
@@ -827,13 +868,15 @@ def page(sel: dict, driver_labels: dict) -> None:
     with st.expander("Inputs: ratings, strength and retirement chance"):
         inputs_table(t, stage, ml)
         if ml:
-            st.caption("D and C are the ELO ratings (two of the ML model's 60 features, with "
-                       "ELO's own chances, recent race pace and form, the circuit's history, "
-                       "the qualifying gaps and the grid). The finishing order of the cars "
-                       "that finish is drawn from the ML strengths, the first 3 places on a "
-                       "sharper temperature. Retirements are drawn first, each car with the "
-                       "hazard model's P(DNF) and a shared race factor (0.05). The DNF "
-                       "counts are the records both retirement models start from.")
+            what = ("ELO's own chances, recent race pace and form, the circuit's history, "
+                    "the qualifying gaps and the grid" if stage == "post_quali" else
+                    "recent race pace and form, the driver's and car's ratings separately")
+            st.caption(f"D and C are the ELO ratings (features of the ML model, with {what}). "
+                       "The finishing order of the cars that finish is drawn from the ML "
+                       "strengths, the first 3 places on a sharper temperature. Retirements "
+                       "are drawn first, each car with the hazard model's P(DNF) and a shared "
+                       "race factor (0.05). The DNF counts are the records both retirement "
+                       "models start from.")
         else:
             st.caption(f"Strength = D + {CFG.finish_car_weight:g}·C. The finishing order of "
                        "the cars that finish is drawn from the strengths; the first "
@@ -881,7 +924,7 @@ OUTCOME_TITLES = {"win": "Win", "podium": "Podium", "points": "Points", "dnf": "
 CAL_KINDS = ("bands", "scores", "finishers")
 
 
-CAL_MODELS = {"ML (XGBoost + hazard)": "ml", "ELO": "elo"}
+CAL_MODELS = {"ML": "ml", "ELO": "elo"}
 
 
 def cal_path(kind: str, stage: str, model: str = "elo"):
@@ -904,14 +947,10 @@ def cal_data(stage: str, model: str = "elo") -> dict | None:
 def cal_sidebar() -> dict:
     st.header("Backtest")
     stage = STAGES[choice("Stage", list(STAGES), "cal:stage")]
-    model = "elo"
-    if stage == "post_quali":
-        model = CAL_MODELS[choice("Model", list(CAL_MODELS), "cal:model",
-                                  help="ML: the app's after-qualifying model (XGBoost + "
-                                       "hazard, walk-forward from 2004). ELO: the rating "
-                                       "simulation (1990 on).")]
-    else:
-        st.caption("Before qualifying the app uses ELO only.")
+    model = CAL_MODELS[choice("Model", list(CAL_MODELS), "cal:model",
+                              help="ML: the app's machine-learned model at this stage ("
+                                   + ML_NAME[stage] + "), walk-forward from 2004. ELO: the "
+                                   "rating simulation (1990 on).")]
 
     data = cal_data(stage, model)
     if data is None:
@@ -949,6 +988,7 @@ def trust_notes() -> None:
     """Plain-language notes, with the numbers read from the CSVs when present."""
     pre = cal_data("pre")
     ml = cal_data("post_quali", "ml")
+    ml_pre = cal_data("pre", "ml")
     tune = "1990-2022 (tune)"
     podium = "Podium favourites above 80% are overconfident"
     longshot = "Win long shots under 2% are too generous"
@@ -984,6 +1024,23 @@ def trust_notes() -> None:
               "(the official grid, with penalties, comes with the result): over 2005-2022 "
               "that costs a little podium accuracy (podium log loss +0.0035) and nothing "
               "clear on winners or points")
+    before = ("Before qualifying the ML model (logit + CatBoost order + hazard retirements) "
+              "is only a little better than ELO, so the two mostly agree")
+    if ml_pre is not None:
+        sc = ml_pre["scores"]
+        periods = list(dict.fromkeys(sc["period"]))
+        bits = []
+        for per in periods:
+            e = _score(sc, per, "points_ll", "elo")
+            m = _score(sc, per, "points_ll", "model")
+            if e is not None and m is not None and pd.notna(e.get("diff_lo")):
+                sig = "significant" if e["diff_lo"] > 0 else "not significant"
+                bits.append(f"{m['value']:.4f} vs {e['value']:.4f} on {per.split(' ')[0]} "
+                            f"({sig})")
+        if bits:
+            before += " (points log loss " + "; ".join(bits) + ")"
+    else:
+        before += " (create its calibration with `py backtest_ml_calibration.py --stage pre`)"
     st.markdown(
         "**How far to trust the numbers**\n"
         "- **Points % is the most reliable, then podium %, then win %.**\n"
@@ -992,7 +1049,8 @@ def trust_notes() -> None:
         "- Retirements are under-predicted in the first races of a new rules era "
         "(first 7 races: 25.5% retired vs 20.3% predicted by ELO over 1998-2026; 23% vs "
         "13% in 2026; the ML hazard model narrows it, 14.8% in 2026).\n"
-        f"- {after}.")
+        f"- {after}.\n"
+        f"- {before}.")
 
 
 def reliability_diagram(bands: pd.DataFrame, outcome: str) -> None:

@@ -185,6 +185,17 @@ def pending_check(src: Path, raw: dict, spec: str) -> list[str]:
         got = mp.pending_stage(race, traw, tdf, engine, hist, grid=official)
         # The app's default: the qualifying order.
         got_q = mp.pending_stage(race, traw, tdf, engine, hist)
+        # Before qualifying, on the race's real entry list (the copy still has
+        # its qualifying, which the pre-race row must not use).
+        got_pre = mp.pending_stage(race, traw, tdf, engine, hist, stage="pre",
+                                   entries=fields[["driverId", "constructorId"]])
+    full_pre = rm.add_rank_columns(features.cached_features("pre"))
+    full_pre = full_pre[full_pre["raceId"] == race_id].reset_index(drop=True)
+    fields_pre_all = build_fields("pre", cache=True)
+    fields_pre = fields_pre_all[fields_pre_all["raceId"] == race_id]
+    pre_cols = features.stage_columns(full_pre, "pre")[0]
+    pre_bad = compare(full_pre, got_pre.X, pre_cols, keys)
+    pre_bad += [f"ELO {b}" for b in compare(fields_pre, got_pre.fields, ELO_CHECK, keys)]
     bad = compare(full, got.X, cols, keys)
     bad += [f"ELO {b}" for b in compare(fields, got.fields, ELO_CHECK + ["grid"], keys)]
     # The training-side transformation on the full data, for this race.
@@ -195,12 +206,15 @@ def pending_check(src: Path, raw: dict, spec: str) -> list[str]:
     bad += [f"qualifying order: {b}" for b in compare(want_q.X, got_q.X, qcols, keys)]
     bad += [f"qualifying order ELO: {b}" for b in
             compare(want_q.fields, got_q.fields, ELO_CHECK + ["grid"], keys)]
-    labels = [c for c in got.X.columns if c.startswith("y_") and got.X[c].notna().any()]
-    bad += [f"label {c} is set" for c in labels]
+    for g in (got, got_pre):
+        labels = [c for c in g.X.columns if c.startswith("y_") and g.X[c].notna().any()]
+        bad += [f"label {c} is set" for c in labels]
+    bad += [f"before qualifying: {b}" for b in pre_bad]
     n_set = int(full[cols].notna().any().sum())
     status = "OK" if not bad else "LEAK"
-    return ([f"{status:4} {label}: {len(cols)} features ({n_set} with values), ELO inputs, "
-             "official grid and qualifying order checked"]
+    return ([f"{status:4} {label}: after qualifying {len(cols)} features ({n_set} with "
+             "values), ELO inputs, official grid and qualifying order; before qualifying "
+             f"{len(pre_cols)} features and ELO inputs checked"]
             + [f"       differs: {b}" for b in bad])
 
 
