@@ -93,6 +93,38 @@ Data) pulls new results from the Jolpica API and recomputes everything; every
 page's caches are keyed on the data files, so they refresh after an update.
 
 - **Drivers / Constructors**: ratings over time, with a summary table.
+  - **Head to head** (below the table): the chance each picked driver
+    (or team) beats each other one, as an N × N heatmap. Each cell is the
+    chance the row beats the column; the rows and columns are ordered by
+    combined rating.
+    - Pick any drivers in the table above. The section uses the same
+      period and filters, and starts with the table's top 4. Up to 20.
+    - Ratings: any of Peak, Best season avg and Period avg (at least one).
+      Basis: "vs grid" (default: each rating minus the grid median at the
+      time, as in the table's "vs grid" columns, fairer across eras) or Raw.
+    - How: each driver's chosen ratings are averaged in rating points
+      first, with equal weights. The gap between two averages then goes
+      through the engine's own `expected_score` at scale 400:
+      1 / (1 + 10^(−gap/400)). For example, 20 points ≈ 53%, 50 ≈ 57%,
+      100 ≈ 64% and 200 ≈ 76%. Averaging the per-rating chances instead
+      would distort large gaps, because the curve is S-shaped.
+    - Why points, not the pos scores: ranks can't say how big a gap is.
+      Among about 820 drivers' peaks, ranks 1 and 2 are about 20 points
+      apart, but ranks 400 and 410 only about 4.
+    - Meaning: for drivers, the chance of finishing ahead **in the same
+      car**. The engine predicts a driver from D + 0.875 × C, so with
+      equal cars only the driver ratings matter. For teams, the chance one
+      team's car finishes ahead of the other's.
+    - Gaps under about 10–20 points (under about 53%) are within the
+      ratings' normal noise.
+    - With exactly two picked, a one-line result is shown, e.g. "Max
+      Verstappen beats Lewis Hamilton 53% of the time in the same car".
+      Below the matrix, a table gives each driver's chosen ratings, the
+      combined rating and the points behind the top driver.
+    - A driver without a qualifying best season (at least half of a
+      season's races in the period) can't be picked while Best season avg
+      is used. If they were picked, they are removed with a note. So are
+      picks that a period or filter change removes from the table.
 - **Predictions**: one race's chances from the race simulation below.
   - Race: the next race (default) or any past race by season and round.
     Stage: before or after qualifying. The next race has both stages once

@@ -9,8 +9,10 @@ from __future__ import annotations
 
 import datetime as dt
 
+import numpy as np
 import pandas as pd
 import plotly.express as px
+import plotly.graph_objects as go
 import streamlit as st
 
 import predictions_app
@@ -31,7 +33,8 @@ VIEWS = {
 # The other views: race predictions and how far to trust them (predictions_app.py).
 PAGES = ["predictions", "calibration"]
 STATE_KEYS = ("sel", "seasons", "from", "to", "columns",
-              "min_on", "min_races", "top_on", "top_n")
+              "min_on", "min_races", "top_on", "top_n",
+              "h2h", "h2h_ratings", "h2h_basis")
 # Filter defaults: both off; the numbers are what each box starts at.
 FILTER_DEFAULTS = {"min_on": False, "min_races": 10, "top_on": False, "top_n": 20}
 
@@ -306,6 +309,183 @@ def summary(view: pd.DataFrame, labels: dict, column: str,
             row["Peak team vs grid %"] = win_chance(team_gap)
         rows.append(row)
     return pd.DataFrame(rows).sort_values("End", ascending=False)
+
+
+# -- head to head -------------------------------------------------------------
+# Head to head in rating points, below the table. Positional scores rank, so
+# they can't say how big a gap is (ranks 1 and 2 by Peak are ~20 points
+# apart, ranks 400 and 410 only ~4); this works in points instead. Each
+# row's chosen ratings are averaged in points first, equal weights, and only
+# the gap between two averages becomes a chance, with the engine's own
+# expected_score. Averaging the per-rating chances instead would distort
+# large gaps, because the conversion is S-shaped.
+H2H_RATINGS = {  # picker name -> (raw column, "vs grid" column) in the table
+    "Peak": ("Peak", "Peak vs grid"),
+    "Best season avg": ("Best season avg", "Best season vs grid"),
+    "Period avg": ("Period avg", "Period vs grid"),
+}
+H2H_BASES = ["vs grid", "Raw"]
+H2H_DEFAULT_N = 4   # first visit: the table's top 4 (as ranked and filtered)
+H2H_MAX = 20        # beyond this the matrix's labels get unreadable
+H2H_NOISE = 20      # points: gaps below this are within the ratings' noise
+H2H_HELP = {
+    "ratings": "The ratings to compare on, averaged in rating points with equal "
+               "weights before the gap is turned into a chance. Peak: the best "
+               "single race. Best season avg: the best season. Period avg: the "
+               "whole period (by default the career). At least one stays picked.",
+    "basis": "**vs grid** (default): each rating minus the grid's median {one} "
+             "rating at the time (for the averages, the median averaged over the "
+             "same races), as in the table's \"vs grid\" columns. Fairer across "
+             "eras, because the level of the whole grid drifts over time. "
+             "**Raw**: the ratings as they are. Either way the gap between two "
+             "{many} is in rating points, so the same formula turns it into a chance.",
+}
+
+
+def keep_some(key):
+    # Deselecting the last pill would leave nothing to compare; undo that.
+    if not state[key]:
+        state[key] = state[f"_{key}"]
+    state[f"_{key}"] = state[key]
+
+
+def short_names(labels: list) -> list:
+    """Names without the years, unless that makes two the same."""
+    short = [lab.rsplit(" (", 1)[0] for lab in labels]
+    return [s if short.count(s) == 1 else lab for s, lab in zip(short, labels)]
+
+
+def h2h_matrix(combined: np.ndarray, scale: float) -> np.ndarray:
+    """P[i, j]: chance that i beats j, from the gap in combined rating."""
+    return expected_score(combined[:, None], combined[None, :], scale)
+
+
+def head_to_head(table: pd.DataFrame, v: str, cfg: dict) -> None:
+    one, many, name_col = cfg["one"], cfg["many"], cfg["column"]
+    scale = config.DEFAULT_CONFIG.elo_scale
+    st.subheader("Head to head")
+
+    # The ratings and basis, read before drawing so the picker can offer
+    # only the rows that have every chosen rating.
+    rkey, bkey, key = f"{v}:h2h_ratings", f"{v}:h2h_basis", f"{v}:h2h"
+    state.setdefault(rkey, list(H2H_RATINGS))
+    state.setdefault(f"_{rkey}", state[rkey])
+    basis = state.get(bkey, H2H_BASES[0])
+    cols = [H2H_RATINGS[r][basis == "vs grid"] for r in H2H_RATINGS if r in state[rkey]]
+
+    has_all = table[cols].notna().all(axis=1)
+    options = table.loc[has_all, name_col].tolist()     # in the table's order
+    lacking = table.loc[~has_all, name_col].tolist()
+    removed = []
+    if key not in state:
+        state[key] = options[:H2H_DEFAULT_N]
+    else:
+        removed = [x for x in state[key] if x not in options]
+        if removed:
+            kept = [x for x in state[key] if x in options]
+            state[key] = kept or options[:H2H_DEFAULT_N]
+
+    st.multiselect(f"{many.capitalize()} to compare", options, key=key,
+                   max_selections=H2H_MAX, placeholder=f"Pick two or more {many}…",
+                   help=f"Any {many} in the table above: the same period and filters. "
+                        f"Starts with the table's top {H2H_DEFAULT_N}. Up to {H2H_MAX}.")
+    with st.container(horizontal=True, vertical_alignment="bottom", gap="medium"):
+        st.pills("Ratings", list(H2H_RATINGS), selection_mode="multi", key=rkey,
+                 on_change=keep_some, args=(rkey,), help=H2H_HELP["ratings"])
+        choice("Basis", H2H_BASES, bkey,
+               help=H2H_HELP["basis"].format(one=one, many=many))
+
+    notes = []
+    no_season = [x for x in removed if x in lacking]
+    gone = [x for x in removed if x not in lacking]
+    if no_season:
+        notes.append(f"Removed {', '.join(no_season)}: no qualifying best season.")
+    if gone:
+        notes.append(f"Removed {', '.join(gone)}: not in the table above (period "
+                     "or filters).")
+    if lacking:
+        sample = ", ".join(lacking[:5]) + (f" and {len(lacking) - 5} more"
+                                           if len(lacking) > 5 else "")
+        notes.append(f"{len(lacking)} {many} in the table have no qualifying best "
+                     "season (at least half of a season's races in the period), so "
+                     f"they can't be picked while Best season avg is used: {sample}.")
+    if notes:
+        st.caption(" ".join(notes))
+
+    picked = state[key]
+    if len(picked) < 2:
+        st.info(f"Pick at least two {many} to compare.")
+        return
+
+    rows = table.set_index(name_col).loc[picked, cols]
+    combined = rows.mean(axis=1).sort_values(ascending=False)
+    rows = rows.loc[combined.index]
+    labels = combined.index.tolist()
+    names = short_names(labels)
+    r = combined.to_numpy(float)
+    p = h2h_matrix(r, scale)
+    n = len(r)
+
+    pct = np.floor(100 * p + 0.5).astype(int)            # rounded half up
+    diag = np.eye(n, dtype=bool)
+    text = np.where(diag, "–", np.char.add(pct.astype(str), "%"))
+    gap = r[:, None] - r[None, :]
+    hover = np.array([[f"<b>{names[i]}</b> vs <b>{names[j]}</b>: –" if i == j else
+                       f"<b>{names[i]}</b> beats <b>{names[j]}</b> {100 * p[i, j]:.1f}%"
+                       f"<br>gap {gap[i, j]:+.0f} points" for j in range(n)]
+                      for i in range(n)])
+    fig = go.Figure(go.Heatmap(
+        z=np.where(diag, 50.0, 100 * p), x=names, y=names, text=text,
+        texttemplate="%{text}", customdata=hover, colorscale="RdBu",
+        zmin=0, zmid=50, zmax=100, hovertemplate="%{customdata}<extra></extra>",
+        colorbar=dict(title="%", thickness=12), xgap=1, ygap=1))
+    fig.update_yaxes(autorange="reversed", title=None)
+    fig.update_xaxes(side="top", title=None)
+    fig.update_layout(height=140 + 40 * n, margin=dict(l=10, r=10, t=10, b=10))
+
+    if n == 2:
+        a, b = names
+        chance = pct[0, 1]
+        what = (f"**{a}** beats **{b}** {chance}% of the time in the same car"
+                if v == "drivers" else
+                f"**{a}**'s car finishes ahead of **{b}**'s {chance}% of the time")
+        ra, rb, apart = (int(np.floor(x + 0.5)) for x in (r[0], r[1], r[0] - r[1]))
+        line = (f"{what} (combined vs grid rating {ra:+d} vs {rb:+d}"
+                if basis == "vs grid" else f"{what} (combined rating {ra} vs {rb}")
+        line += f", {apart} points apart)."
+        if r[0] - r[1] < H2H_NOISE:
+            line += " That gap is within the ratings' normal noise: close to even."
+        st.markdown(line)
+    st.plotly_chart(fig, width="stretch")
+
+    examples = ", ".join(f"{g} ≈ {100 * expected_score(g, 0.0, scale):.0f}%"
+                         for g in (20, 50, 100, 200))
+    if v == "drivers":
+        meaning = ("Each cell is the chance the **row** driver finishes ahead of the "
+                   "**column** driver **in the same car**. The engine predicts a "
+                   f"driver from D + {config.DEFAULT_CONFIG.driver_car_weight:g} × C "
+                   "(C = the car's rating), so with equal cars C cancels and only the "
+                   "driver ratings matter.")
+    else:
+        meaning = ("Each cell is the chance the **row** team's car finishes ahead of "
+                   "the **column** team's.")
+    st.caption(f"{meaning} Each {one}'s chosen ratings are averaged in rating points "
+               "first, with equal weights; the gap between two averages becomes a "
+               f"chance with the ELO formula 1 / (1 + 10^(−gap / {scale:g})): "
+               f"{examples}. Gaps under about 10–20 points (under about 53%) are "
+               "within the ratings' normal noise.")
+
+    fmt = "%+d" if basis == "vs grid" else "%d"
+    out = rows.reset_index()
+    out["Combined"] = combined.to_numpy()
+    out["Behind top"] = combined.iloc[0] - combined.to_numpy()
+    col_config = {c: st.column_config.NumberColumn(format=fmt) for c in cols}
+    col_config["Combined"] = st.column_config.NumberColumn(
+        format="%+.0f" if basis == "vs grid" else "%.0f",
+        help="The average of the chosen ratings, in rating points (equal weights).")
+    col_config["Behind top"] = st.column_config.NumberColumn(
+        format="%.0f", help=f"Rating points behind the top {one} in this selection.")
+    st.dataframe(out, hide_index=True, width="stretch", column_config=col_config)
 
 
 # -- setup ------------------------------------------------------------------
@@ -672,3 +852,5 @@ for c, (a, b) in POS_SCORES.items():
 col_config[OVERALL] = st.column_config.NumberColumn(help=OVERALL_HELP, format="%.2f")
 st.dataframe(table, hide_index=True, width="stretch",
              column_order=["#", cfg["column"], *shown_cols], column_config=col_config)
+# Head to head in rating points, for rows of the table as shown.
+head_to_head(table, v, cfg)
